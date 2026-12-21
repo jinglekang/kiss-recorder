@@ -1,0 +1,500 @@
+pub mod hud;
+pub mod launcher;
+pub mod picker;
+
+use crate::capture::{mic, start_recording_session};
+use crate::config::{CaptureScope, generate_output_filepath};
+use crate::platform;
+use crate::state::{
+    AppState, CaptureTarget, ExternalCommand, RecordSessionConfig, RecorderPhase,
+};
+use crate::tray::SystemTrayManager;
+use crossbeam_channel::Sender;
+use gpui::{
+    App, Bounds, Entity, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, point, prelude::*, px, size,
+};
+use std::rc::Rc;
+
+pub const LAUNCHER_WIDTH: f32 = 336.0;
+pub const LAUNCHER_HEIGHT_COLLAPSED: f32 = 252.0;
+pub const LAUNCHER_HEIGHT_EXPANDED: f32 = 416.0;
+
+pub const HUD_WINDOW_WIDTH: f32 = 192.0;
+pub const HUD_WINDOW_HEIGHT: f32 = 46.0;
+
+/// 应用级窗口与录制会话编排器
+#[derive(Clone)]
+pub struct AppCoordinator {
+    pub state: Entity<AppState>,
+    pub cmd_tx: Sender<ExternalCommand>,
+    pub tray: Option<Rc<SystemTrayManager>>,
+}
+
+impl AppCoordinator {
+    pub fn open_launcher(&self, cx: &mut App) {
+        let existing = self.state.read(cx).launcher_window;
+        if let Some(handle) = existing
+            && handle
+                .update(cx, |_, window, _| {
+                    window.activate_window();
+                })
+                .is_ok()
+        {
+            return;
+        }
+
+        let is_expanded = self.state.read(cx).advanced_open;
+        let h = if is_expanded {
+            LAUNCHER_HEIGHT_EXPANDED
+        } else {
+            LAUNCHER_HEIGHT_COLLAPSED
+        };
+        let bounds = Bounds::centered(None, size(px(LAUNCHER_WIDTH), px(h)), cx);
+        let coord = self.clone();
+        let state_for_win = self.state.clone();
+
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("极简录屏".into()),
+                    appears_transparent: true,
+                    ..Default::default()
+                }),
+                is_resizable: false,
+                ..Default::default()
+            },
+            move |window, cx| {
+                let handle = window.window_handle();
+                state_for_win.update(cx, |st, _| {
+                    st.launcher_window = Some(handle);
+                });
+                cx.new(|_| launcher::LauncherView::new(coord))
+            },
+        )
+        .detach_and_log_err(cx);
+    }
+
+    pub fn close_launcher(&self, cx: &mut App) {
+        let handle_opt = self.state.update(cx, |st, _| st.launcher_window.take());
+        if let Some(handle) = handle_opt {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        }
+    }
+
+    pub fn close_picker(&self, cx: &mut App) {
+        let handle_opt = self.state.update(cx, |st, _| st.picker_window.take());
+        if let Some(handle) = handle_opt {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        }
+    }
+
+    pub fn close_hud(&self, cx: &mut App) {
+        let handle_opt = self.state.update(cx, |st, _| st.hud_window.take());
+        if let Some(handle) = handle_opt {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        }
+    }
+
+    /// 刷新系统音频与麦克风设备列表（展开高级设置时实时调用）
+    pub fn refresh_devices(&self, cx: &mut App) {
+        let sys_devs = mic::enumerate_system_output_devices();
+        let mic_devs = mic::enumerate_mic_devices();
+        let displays = platform::enumerate_displays(cx);
+        self.state.update(cx, |st, cx| {
+            st.system_audio_devices = sys_devs;
+            st.mic_devices = mic_devs;
+            if !displays.is_empty() {
+                st.displays = displays;
+            }
+            cx.notify();
+        });
+    }
+
+    /// 用户在主面板点击“开始录制”或通过托盘触发录制
+    pub fn trigger_record_flow(&self, cx: &mut App) {
+        let (phase, scope, disp_opt) = {
+            let st = self.state.read(cx);
+            (st.phase, st.prefs.scope, st.current_display().cloned())
+        };
+
+        if phase != RecorderPhase::Idle {
+            return;
+        }
+
+        self.state.update(cx, |st, _| {
+            st.error_message = None;
+            st.status_message = None;
+        });
+
+        match scope {
+            CaptureScope::FullScreen => {
+                let disp = disp_opt.unwrap_or(crate::state::DisplayInfo {
+                    id: 0,
+                    name: "主屏幕".into(),
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale_factor: 1.0,
+                    is_primary: true,
+                });
+                let target = CaptureTarget::Display {
+                    display_id: disp.id,
+                    width: disp.width,
+                    height: disp.height,
+                };
+                self.begin_recording(target, cx);
+            }
+            CaptureScope::Window => {
+                let windows = platform::enumerate_desktop_windows();
+                self.close_launcher(cx);
+                self.state.update(cx, |st, cx| {
+                    st.candidate_windows = windows;
+                    st.phase = RecorderPhase::PickingWindow;
+                    cx.notify();
+                });
+                self.open_picker_overlay(cx);
+            }
+            CaptureScope::Region => {
+                self.close_launcher(cx);
+                self.state.update(cx, |st, cx| {
+                    st.phase = RecorderPhase::PickingRegion;
+                    cx.notify();
+                });
+                self.open_picker_overlay(cx);
+            }
+        }
+    }
+
+    pub fn cancel_picking(&self, cx: &mut App) {
+        self.close_picker(cx);
+        self.state.update(cx, |st, cx| {
+            st.phase = RecorderPhase::Idle;
+            cx.notify();
+        });
+        self.open_launcher(cx);
+    }
+
+    fn open_picker_overlay(&self, cx: &mut App) {
+        let screens = cx.displays();
+        let idx = self.state.read(cx).prefs.selected_display_index;
+        let Some(screen) = screens.get(idx).or_else(|| screens.first()).cloned() else {
+            self.cancel_picking(cx);
+            return;
+        };
+
+        let bounds = screen.bounds();
+        let display_id = screen.id();
+        let coord = self.clone();
+        let coord_err = self.clone();
+        let state_for_win = self.state.clone();
+
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                display_id: Some(display_id),
+                titlebar: None,
+                window_background: WindowBackgroundAppearance::Transparent,
+                focus: true,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                ..Default::default()
+            },
+            move |window, cx| {
+                platform::configure_picker_overlay_window(window);
+                let handle = window.window_handle();
+                state_for_win.update(cx, |st, _| {
+                    st.picker_window = Some(handle);
+                });
+                cx.new(|cx| picker::PickerOverlayView::new(coord, window, cx))
+            },
+        );
+
+        cx.spawn(async move |cx| {
+            if let Err(err) = open_task.await {
+                cx.update(|cx| {
+                    coord_err.state.update(cx, |st, cx| {
+                        st.phase = RecorderPhase::Idle;
+                        st.error_message = Some(format!("无法打开选区遮罩层: {err:#}"));
+                        cx.notify();
+                    });
+                    coord_err.open_launcher(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 正式启动底层采集 + 硬件编码会话：先等待右上角防录屏悬浮胶囊创建完毕拿到原生窗口 ID，再启动采集流彻底剔除它
+    pub fn begin_recording(&self, target: CaptureTarget, cx: &mut App) {
+        self.close_picker(cx);
+
+        let screens = cx.displays();
+        let idx = self.state.read(cx).prefs.selected_display_index;
+        let screen_opt = screens.get(idx).or_else(|| screens.first()).cloned();
+
+        let hud_size = size(px(HUD_WINDOW_WIDTH), px(HUD_WINDOW_HEIGHT));
+        let (display_id_opt, bounds) = if let Some(screen) = screen_opt {
+            let sb = screen.bounds();
+            let origin = point(
+                sb.right() - hud_size.width - px(24.0),
+                sb.top() + px(36.0),
+            );
+            (
+                Some(screen.id()),
+                Bounds {
+                    origin,
+                    size: hud_size,
+                },
+            )
+        } else {
+            (None, Bounds::centered(None, hud_size, cx))
+        };
+
+        let id_slot = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let id_slot_cb = id_slot.clone();
+        let coord_hud = self.clone();
+        let state_for_hud = self.state.clone();
+
+        let hud_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                display_id: display_id_opt,
+                titlebar: None,
+                window_background: WindowBackgroundAppearance::Transparent,
+                focus: false, // 不抢夺用户当前正在录制/操作的目标窗口焦点
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: true,
+                is_resizable: false,
+                ..Default::default()
+            },
+            move |window, cx| {
+                if let Some(native_id) = platform::configure_hud_window(window) {
+                    id_slot_cb.set(native_id);
+                }
+                let handle = window.window_handle();
+                state_for_hud.update(cx, |st, _| {
+                    st.hud_window = Some(handle);
+                });
+                cx.new(|_| hud::HudView::new(coord_hud))
+            },
+        );
+
+        let coord = self.clone();
+        cx.spawn(async move |cx| {
+            let _ = hud_task.await;
+            let excluded_hud_id = id_slot.get();
+            cx.update(|cx| {
+                coord.start_session_after_hud_ready(target, excluded_hud_id, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn start_session_after_hud_ready(
+        &self,
+        target: CaptureTarget,
+        excluded_hud_id: u64,
+        cx: &mut App,
+    ) {
+        let session_cfg_res: anyhow::Result<RecordSessionConfig> = {
+            let st = self.state.read(cx);
+            st.prefs.ensure_output_dir().map(|dir| {
+                let output_path = generate_output_filepath(&dir);
+                RecordSessionConfig {
+                    target,
+                    record_system_audio: st.prefs.record_system_audio,
+                    record_mic: st.prefs.record_mic,
+                    system_audio_device_id: st.prefs.system_audio_device_id.clone(),
+                    mic_device_id: st.prefs.mic_device_id.clone(),
+                    fps: st.prefs.fps,
+                    output_path,
+                    excluded_hud_window_id: excluded_hud_id,
+                }
+            })
+        };
+
+        let session_cfg = match session_cfg_res {
+            Ok(c) => c,
+            Err(err) => {
+                self.close_hud(cx);
+                self.state.update(cx, |st, cx| {
+                    st.phase = RecorderPhase::Idle;
+                    st.error_message = Some(format!("准备输出目录失败: {err:#}"));
+                    cx.notify();
+                });
+                self.open_launcher(cx);
+                return;
+            }
+        };
+
+        match start_recording_session(session_cfg, self.cmd_tx.clone()) {
+            Ok(controller) => {
+                let clock = controller.clock();
+                self.sync_taskbar_and_tray(RecorderPhase::Recording, cx);
+                self.close_launcher(cx);
+
+                self.state.update(cx, |st, cx| {
+                    st.phase = RecorderPhase::Recording;
+                    st.active_clock = Some(clock);
+                    st.active_controller = Some(controller);
+                    cx.notify();
+                });
+            }
+            Err(err) => {
+                self.close_hud(cx);
+                self.sync_taskbar_and_tray(RecorderPhase::Idle, cx);
+                self.state.update(cx, |st, cx| {
+                    st.phase = RecorderPhase::Idle;
+                    st.error_message = Some(format!("启动录制失败: {err:#}"));
+                    cx.notify();
+                });
+                self.open_launcher(cx);
+            }
+        }
+    }
+
+    pub fn toggle_pause_resume(&self, cx: &mut App) {
+        let mut next_phase = None;
+        self.state.update(cx, |st, cx| {
+            let Some(ref mut ctrl) = st.active_controller else {
+                return;
+            };
+            match st.phase {
+                RecorderPhase::Recording => {
+                    if ctrl.pause().is_ok() {
+                        st.phase = RecorderPhase::Paused;
+                        next_phase = Some(RecorderPhase::Paused);
+                    }
+                }
+                RecorderPhase::Paused => {
+                    if ctrl.resume().is_ok() {
+                        st.phase = RecorderPhase::Recording;
+                        next_phase = Some(RecorderPhase::Recording);
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+        });
+
+        if let Some(p) = next_phase {
+            self.sync_taskbar_and_tray(p, cx);
+        }
+    }
+
+    pub fn stop_recording(&self, auto_closed_by_target: bool, cx: &mut App) {
+        let controller_opt = self.state.update(cx, |st, cx| {
+            if !matches!(st.phase, RecorderPhase::Recording | RecorderPhase::Paused) {
+                return None;
+            }
+            st.phase = RecorderPhase::Finalizing;
+            st.active_clock = None;
+            cx.notify();
+            st.active_controller.take()
+        });
+
+        let Some(controller) = controller_opt else {
+            return;
+        };
+
+        self.close_hud(cx);
+        let finalize_res = controller.stop();
+
+        self.state.update(cx, |st, cx| {
+            st.phase = RecorderPhase::Idle;
+            match finalize_res {
+                Ok(saved_path) => {
+                    let filename = saved_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("录像.mp4")
+                        .to_string();
+                    st.status_message = Some(if auto_closed_by_target {
+                        format!("目标窗口已关闭，已自动保存 {filename}")
+                    } else {
+                        format!("已保存 {filename}")
+                    });
+                    st.last_saved_path = Some(saved_path);
+                }
+                Err(err) => {
+                    st.error_message = Some(format!("保存 MP4 失败: {err:#}"));
+                }
+            }
+            cx.notify();
+        });
+
+        self.open_launcher(cx);
+        self.sync_taskbar_and_tray(RecorderPhase::Idle, cx);
+    }
+
+    fn sync_taskbar_and_tray(&self, phase: RecorderPhase, cx: &mut App) {
+        if let Some(ref tray) = self.tray {
+            tray.sync_phase(phase);
+        }
+        let is_rec = matches!(phase, RecorderPhase::Recording | RecorderPhase::Paused);
+        let is_paused = phase == RecorderPhase::Paused;
+
+        let launcher_handle = self.state.read(cx).launcher_window;
+        if let Some(handle) = launcher_handle {
+            let _ = handle.update(cx, |_, window, _| {
+                platform::update_taskbar_recording_indicator(Some(window), is_rec, is_paused);
+            });
+        } else {
+            platform::update_taskbar_recording_indicator(None, is_rec, is_paused);
+        }
+    }
+
+    pub fn handle_external_command(&self, cmd: ExternalCommand, cx: &mut App) {
+        match cmd {
+            ExternalCommand::StartOrStopToggle => {
+                let phase = self.state.read(cx).phase;
+                match phase {
+                    RecorderPhase::Idle => self.trigger_record_flow(cx),
+                    RecorderPhase::Recording | RecorderPhase::Paused => {
+                        self.stop_recording(false, cx)
+                    }
+                    RecorderPhase::PickingWindow | RecorderPhase::PickingRegion => {
+                        self.cancel_picking(cx)
+                    }
+                    RecorderPhase::Finalizing => {}
+                }
+            }
+            ExternalCommand::PauseOrResumeToggle => self.toggle_pause_resume(cx),
+            ExternalCommand::StopRecording => self.stop_recording(false, cx),
+            ExternalCommand::TargetWindowClosed => self.stop_recording(true, cx),
+            ExternalCommand::ShowLauncher => {
+                if self.state.read(cx).phase == RecorderPhase::Idle {
+                    self.open_launcher(cx);
+                }
+            }
+            ExternalCommand::OpenOutputFolder => {
+                let target_path = {
+                    let st = self.state.read(cx);
+                    st.last_saved_path
+                        .clone()
+                        .unwrap_or_else(|| st.prefs.output_dir.clone())
+                };
+                platform::reveal_in_file_manager(&target_path);
+            }
+            ExternalCommand::QuitApp => {
+                let phase = self.state.read(cx).phase;
+                if matches!(phase, RecorderPhase::Recording | RecorderPhase::Paused) {
+                    self.stop_recording(false, cx);
+                }
+                cx.quit();
+            }
+        }
+    }
+}
