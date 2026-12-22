@@ -59,12 +59,18 @@ fn waveforms([system, mic]: Waveforms) -> impl IntoElement {
 /// - 按住计时区可随意拖拽移动位置
 pub struct HudView {
     coord: AppCoordinator,
+    // The border shares the HUD lifetime, including pause and failed starts.
+    _border: Option<crate::platform::RegionBorder>,
     is_hovered: bool,
     waves: Waveforms,
 }
 
 impl HudView {
-    pub fn new(coord: AppCoordinator, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(
+        coord: AppCoordinator,
+        border: Option<crate::platform::RegionBorder>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let prefs = &coord.state.read(cx).prefs;
         if prefs.record_system_audio || prefs.record_mic {
             // 只刷新胶囊，保留主面板和托盘原有的刷新频率。
@@ -82,6 +88,7 @@ impl HudView {
         }
         Self {
             coord,
+            _border: border,
             is_hovered: false,
             waves: SILENCE,
         }

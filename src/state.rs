@@ -115,8 +115,8 @@ pub struct RecordSessionConfig {
     pub mic_device_id: Option<String>,
     pub fps: u32,
     pub output_path: PathBuf,
-    /// 右上角悬浮胶囊原生窗口 ID（macOS `CGWindowID` / Windows `HWND`），从采集流中彻底剔除
-    pub excluded_hud_window_id: u64,
+    /// ScreenCaptureKit 排除录制胶囊与自选区域边框。零表示没有相应的窗口。
+    pub excluded_window_ids: [u64; 2],
 }
 
 /// 底层采集与硬件编码会话控制接口

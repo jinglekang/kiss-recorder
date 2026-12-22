@@ -318,6 +318,15 @@ impl AppCoordinator {
 
         let id_slot = std::rc::Rc::new(std::cell::Cell::new(0u64));
         let id_slot_cb = id_slot.clone();
+        let border = self
+            .state
+            .read(cx)
+            .current_display()
+            .and_then(|display| platform::show_region_border(&target, display));
+        #[cfg(target_os = "macos")]
+        let border_id = border.as_ref().map_or(0, platform::RegionBorder::window_id);
+        #[cfg(not(target_os = "macos"))]
+        let border_id = 0;
         let coord_hud = self.clone();
         let state_for_hud = self.state.clone();
 
@@ -347,7 +356,7 @@ impl AppCoordinator {
                     stop.stop_recording(None, cx);
                     false
                 });
-                cx.new(|cx| hud::HudView::new(coord_hud, cx))
+                cx.new(|cx| hud::HudView::new(coord_hud, border, cx))
             },
         );
 
@@ -364,9 +373,8 @@ impl AppCoordinator {
                 });
                 return;
             }
-            let excluded_hud_id = id_slot.get();
             cx.update(|cx| {
-                coord.start_session_after_hud_ready(target, excluded_hud_id, cx);
+                coord.start_session_after_hud_ready(target, [id_slot.get(), border_id], cx);
             });
         })
         .detach();
@@ -375,7 +383,7 @@ impl AppCoordinator {
     fn start_session_after_hud_ready(
         &self,
         target: CaptureTarget,
-        excluded_hud_id: u64,
+        excluded_window_ids: [u64; 2],
         cx: &mut App,
     ) {
         let session_cfg_res: anyhow::Result<RecordSessionConfig> = {
@@ -390,7 +398,7 @@ impl AppCoordinator {
                     mic_device_id: st.prefs.mic_device_id.clone(),
                     fps: st.prefs.fps,
                     output_path,
-                    excluded_hud_window_id: excluded_hud_id,
+                    excluded_window_ids,
                 }
             })
         };

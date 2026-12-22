@@ -1,4 +1,4 @@
-use crate::state::{DesktopWindowInfo, DisplayInfo};
+use crate::state::{CaptureTarget, DesktopWindowInfo, DisplayInfo};
 use gpui::Window;
 use std::path::Path;
 use std::process::Command;
@@ -8,6 +8,65 @@ pub mod macos;
 
 #[cfg(target_os = "windows")]
 pub mod windows;
+
+#[cfg(target_os = "macos")]
+pub(crate) use macos::RegionBorder;
+#[cfg(target_os = "windows")]
+pub(crate) use windows::RegionBorder;
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub(crate) type RegionBorder = ();
+
+// Use the encoder's aligned physical rectangle. Keep the line outside the
+// recording where possible, and on the correct display at screen edges.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+fn border_span(start: i32, length: u32, limit: u32, line: i32) -> (i32, i32) {
+    let end = (start + length as i32 + line).min(limit as i32);
+    ((start - line).max(0), end)
+}
+
+pub(crate) fn show_region_border(
+    target: &CaptureTarget,
+    display: &DisplayInfo,
+) -> Option<RegionBorder> {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    if let CaptureTarget::Region {
+        display_id,
+        x,
+        y,
+        width,
+        height,
+    } = *target
+        && display_id == display.id
+    {
+        let line = (2. * display.scale_factor).round().max(1.) as i32;
+        let (left, right) = border_span(x, width, display.width, line);
+        let (top, bottom) = border_span(y, height, display.height, line);
+        if right - left > line * 2 && bottom - top > line * 2 {
+            let bounds = gpui::Bounds {
+                origin: gpui::point(left, top),
+                size: gpui::size(right - left, bottom - top),
+            };
+            return match RegionBorder::show(display, bounds, line) {
+                Ok(border) => Some(border),
+                Err(err) => {
+                    log::warn!("Failed to show recording border: {err:#}");
+                    None
+                }
+            };
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let _ = (target, display);
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn region_border_follows_aligned_pixels_and_stays_on_screen() {
+    assert_eq!(border_span(30, 640, 1920, 3), (27, 673));
+    assert_eq!(border_span(0, 1920, 1920, 2), (0, 1920));
+    assert_eq!(border_span(1900, 64, 1920, 2), (1898, 1920));
+}
 
 /// 对右上角悬浮计时胶囊窗口应用系统级强化：
 /// 1. 防录屏穿透隐身（Windows `WDA_EXCLUDEFROMCAPTURE` / macOS `NSWindowSharingNone` + `CGWindowID`）

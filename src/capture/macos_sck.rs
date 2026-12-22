@@ -116,9 +116,8 @@ impl MacSckRecordingSession {
             None
         };
 
-        // 枚举 SCShareableContent，构建过滤掉右上角悬浮胶囊（excluded_hud_window_id）的 SCContentFilter
         let content = query_shareable_content_blocking()?;
-        let filter = build_sc_filter(&content, &cfg.target, cfg.excluded_hud_window_id)?;
+        let filter = build_sc_filter(&content, &cfg.target, &cfg.excluded_window_ids)?;
 
         let delegate = SckStopDelegate::new(StopDelegateIvars {
             clock: Arc::downgrade(&clock),
@@ -317,7 +316,7 @@ fn query_shareable_content_blocking() -> anyhow::Result<Retained<SCShareableCont
 fn build_sc_filter(
     content: &SCShareableContent,
     target: &CaptureTarget,
-    excluded_hud_window_id: u64,
+    excluded_window_ids: &[u64],
 ) -> anyhow::Result<Retained<SCContentFilter>> {
     unsafe {
         match *target {
@@ -340,13 +339,11 @@ fn build_sc_filter(
                     .find(|d| u64::from(d.displayID()) == display_id)
                     .ok_or_else(|| anyhow!("所选显示器已断开"))?;
 
-                // 将右上角 GPUI 悬浮计时胶囊加入 excludingWindows，从源头彻底抹除（无任何残影与阴影）
                 let mut excluded_vec: Vec<Retained<SCWindow>> = Vec::new();
-                if excluded_hud_window_id > 0 {
-                    for win in content.windows() {
-                        if win.windowID() as u64 == excluded_hud_window_id {
-                            excluded_vec.push(win);
-                        }
+                for win in content.windows() {
+                    let id = u64::from(win.windowID());
+                    if id != 0 && excluded_window_ids.contains(&id) {
+                        excluded_vec.push(win);
                     }
                 }
                 let refs: Vec<&SCWindow> = excluded_vec.iter().map(|w| &**w).collect();

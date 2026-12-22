@@ -104,6 +104,113 @@ pub fn configure_picker_overlay_window(window: &Window) {
     }
 }
 
+/// A hollow native window needs no per-frame updates or full-screen GPUI surface.
+pub(crate) struct RegionBorder(HWND);
+
+impl RegionBorder {
+    pub(super) fn show(
+        display: &crate::state::DisplayInfo,
+        bounds: gpui::Bounds<i32>,
+        line: i32,
+    ) -> anyhow::Result<Self> {
+        use std::sync::OnceLock;
+        use windows::Win32::Foundation::{COLORREF, HINSTANCE, LRESULT, WPARAM};
+        use windows::Win32::Graphics::Gdi::{
+            COMPLEXREGION, CombineRgn, CreateRectRgn, CreateSolidBrush, RGN_DIFF, SetWindowRgn,
+        };
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, LWA_ALPHA, RegisterClassW, SW_SHOWNOACTIVATE,
+            SetLayeredWindowAttributes, ShowWindow, WM_CLOSE, WNDCLASSW, WS_EX_LAYERED,
+            WS_EX_TRANSPARENT, WS_POPUP,
+        };
+        use windows_core::w;
+
+        const CLASS: PCWSTR = w!("KissRecorderRegionBorder");
+        static REGISTERED: OnceLock<bool> = OnceLock::new();
+        unsafe extern "system" fn border_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            // Only the HUD owns and closes this non-interactive window.
+            if msg == WM_CLOSE {
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            let registered = REGISTERED.get_or_init(|| {
+                let brush = CreateSolidBrush(COLORREF(0x4444ef));
+                if brush.is_invalid() {
+                    return false;
+                }
+                let class = WNDCLASSW {
+                    hInstance: instance,
+                    lpszClassName: CLASS,
+                    lpfnWndProc: Some(border_proc),
+                    hbrBackground: brush,
+                    ..Default::default()
+                };
+                if RegisterClassW(&class) == 0 {
+                    let _ = DeleteObject(brush.into());
+                    return false;
+                }
+                true
+            });
+            anyhow::ensure!(*registered, "Could not register the border window class");
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            GetMonitorInfoW(HMONITOR(display.id as *mut c_void), &mut info).ok()?;
+            let (w, h) = (bounds.size.width, bounds.size.height);
+            let border = Self(CreateWindowExW(
+                WS_EX_NOACTIVATE
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_TOPMOST
+                    | WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT,
+                CLASS,
+                PCWSTR::null(),
+                WS_POPUP,
+                info.rcMonitor.left + bounds.origin.x,
+                info.rcMonitor.top + bounds.origin.y,
+                w,
+                h,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?);
+            SetLayeredWindowAttributes(border.0, COLORREF::default(), 255, LWA_ALPHA)?;
+            SetWindowDisplayAffinity(border.0, WDA_EXCLUDEFROMCAPTURE)?;
+
+            let outer = CreateRectRgn(0, 0, w, h);
+            let inner = CreateRectRgn(line, line, w - line, h - line);
+            let hollow = CombineRgn(Some(outer), Some(outer), Some(inner), RGN_DIFF);
+            let _ = DeleteObject(inner.into());
+            // SetWindowRgn takes ownership on success only.
+            if hollow != COMPLEXREGION || SetWindowRgn(border.0, Some(outer), false) == 0 {
+                let _ = DeleteObject(outer.into());
+                anyhow::bail!("Could not apply the recording border");
+            }
+            let _ = ShowWindow(border.0, SW_SHOWNOACTIVATE);
+            Ok(border)
+        }
+    }
+}
+
+impl Drop for RegionBorder {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0);
+        }
+    }
+}
+
 pub fn set_launcher_excluded(window: &Window, excluded: bool) {
     use windows::Win32::UI::WindowsAndMessaging::WDA_NONE;
     let affinity = if excluded { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };

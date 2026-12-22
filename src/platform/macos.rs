@@ -46,25 +46,25 @@ pub(crate) fn configure_launcher_titlebar(window: &Window, background: u32) {
     ns_window.setTitlebarAppearsTransparent(true);
 }
 
-/// 将右上角悬浮胶囊设为：
-/// - `NSWindowSharingType::None` + 返回 `windowNumber`（`CGWindowID`）供 `ScreenCaptureKit` 从采集流彻底剔除
-/// - `NSStatusWindowLevel` 全局置顶 + `setHasShadow(false)` 消除透明弹窗默认轮廓阴影
-/// - `CanJoinAllSpaces | FullScreenAuxiliary` 跨空间常驻
-pub fn configure_hud_window(window: &Window) -> Option<u64> {
-    let ns_window = extract_ns_window(window)?;
+/// 胶囊和边框共享透明、无阴影、跨空间置顶的设置，捕获时再按窗口 ID 排除。
+fn configure_recording_overlay(ns_window: &NSWindow) {
     ns_window.setSharingType(NSWindowSharingType::None);
     ns_window.setLevel(NSStatusWindowLevel);
     ns_window.setHasShadow(false);
     ns_window.setOpaque(false);
     ns_window.setBackgroundColor(Some(&NSColor::clearColor()));
-    ns_window.setMovableByWindowBackground(true);
     ns_window.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::FullScreenAuxiliary
             | NSWindowCollectionBehavior::Stationary,
     );
-    let window_id = ns_window.windowNumber();
-    Some(window_id.max(0) as u64)
+}
+
+pub fn configure_hud_window(window: &Window) -> Option<u64> {
+    let ns_window = extract_ns_window(window)?;
+    configure_recording_overlay(&ns_window);
+    ns_window.setMovableByWindowBackground(true);
+    Some(ns_window.windowNumber().max(0) as u64)
 }
 
 pub fn configure_picker_overlay_window(window: &Window) {
@@ -76,6 +76,77 @@ pub fn configure_picker_overlay_window(window: &Window) {
     ns_window.setHasShadow(false);
     ns_window.setOpaque(false);
     ns_window.setBackgroundColor(Some(&NSColor::clearColor()));
+}
+
+pub(crate) struct RegionBorder(Retained<NSWindow>);
+
+impl RegionBorder {
+    pub(super) fn show(
+        display: &crate::state::DisplayInfo,
+        bounds: gpui::Bounds<i32>,
+        line: i32,
+    ) -> anyhow::Result<Self> {
+        use objc2::MainThreadOnly;
+        use objc2_app_kit::{NSBackingStoreType, NSBox, NSBoxType, NSTitlePosition, NSWindowStyleMask};
+        use objc2_core_graphics::CGMainDisplayID;
+
+        let mtm = MainThreadMarker::new().ok_or_else(|| anyhow::anyhow!("Not on the UI thread"))?;
+        let scale = f64::from(display.scale_factor);
+        let screen = CGDisplayBounds(display.id as CGDirectDisplayID);
+        // Core Graphics uses a top-left origin, AppKit a bottom-left origin.
+        let main_height = CGDisplayBounds(CGMainDisplayID()).size.height;
+        let frame = CGRect {
+            origin: CGPoint {
+                x: screen.origin.x + f64::from(bounds.origin.x) / scale,
+                y: main_height - screen.origin.y
+                    - f64::from(bounds.origin.y + bounds.size.height) / scale,
+            },
+            size: CGSize {
+                width: f64::from(bounds.size.width) / scale,
+                height: f64::from(bounds.size.height) / scale,
+            },
+        };
+        let window = unsafe {
+            let window = NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                frame,
+                NSWindowStyleMask::Borderless,
+                NSBackingStoreType::Buffered,
+                false,
+            );
+            window.setReleasedWhenClosed(false);
+            window
+        };
+        configure_recording_overlay(&window);
+        window.setIgnoresMouseEvents(true);
+        let view = NSBox::initWithFrame(
+            NSBox::alloc(mtm),
+            CGRect {
+                origin: CGPoint::default(),
+                size: frame.size,
+            },
+        );
+        view.setBoxType(NSBoxType::Custom);
+        view.setTitlePosition(NSTitlePosition::NoTitle);
+        view.setFillColor(&NSColor::clearColor());
+        view.setBorderWidth(f64::from(line) / scale);
+        view.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            239. / 255., 68. / 255., 68. / 255., 1.,
+        ));
+        window.setContentView(Some(&view));
+        window.orderFrontRegardless();
+        Ok(Self(window))
+    }
+
+    pub(crate) fn window_id(&self) -> u64 {
+        self.0.windowNumber().max(0) as u64
+    }
+}
+
+impl Drop for RegionBorder {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 /// 在 macOS Dock 图标上同步展示录制状态徽标（`● REC` / `❚❚`）
