@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test and Build (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            artifact_name: kiss-recorder-macos-arm64
+            bin_path: target/release/kiss-recorder
+          - os: windows-latest
+            artifact_name: kiss-recorder-windows-x64
+            bin_path: target/release/kiss-recorder.exe
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.bin_path }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: kiss-recorder-*
+          merge-multiple: true
+
+      - name: Prepare release assets
+        run: |
+          zip kiss-recorder-windows-x64.zip kiss-recorder.exe
+          chmod 755 kiss-recorder
+          tar -czf kiss-recorder-macos-arm64.tar.gz kiss-recorder
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            kiss-recorder-windows-x64.zip kiss-recorder-macos-arm64.tar.gz
