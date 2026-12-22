@@ -2,8 +2,9 @@ use crate::config::align_even_dimension;
 use crate::state::{CaptureTarget, DesktopWindowInfo, RecorderPhase};
 use crate::ui::AppCoordinator;
 use gpui::{
-    Bounds, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Window, div, point, prelude::*, px, rgba, size,
+    Anchor, Bounds, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Window, anchored, div, point, prelude::*, px,
+    rgba, size,
 };
 
 fn local_window_bounds(
@@ -39,6 +40,36 @@ fn physical_size(bounds: Bounds<Pixels>, scale: f32) -> (u32, u32) {
     )
 }
 
+fn size_badge(bounds: Bounds<Pixels>, text: String, window: &Window) -> impl IntoElement {
+    let height = px(26.);
+    let gap = px(6.);
+    // 优先放在上方，GPUI 会在空间不足时翻到另一侧。上下都放不下时改用左右两侧。
+    let badge = if bounds.top() < height + gap
+        && window.viewport_size().height - bounds.bottom() < height + gap
+    {
+        anchored()
+            .attach(bounds, Anchor::TopRight)
+            .anchor(Anchor::TopLeft)
+            .offset(point(gap, px(0.)))
+    } else {
+        anchored()
+            .attach(bounds, Anchor::TopLeft)
+            .anchor(Anchor::BottomLeft)
+            .offset(point(px(0.), -gap))
+    };
+    badge.snap_to_window_with_margin(px(8.)).child(
+        div()
+            .px_2()
+            .bg(rgba(0xDC2626F2))
+            .text_xs()
+            .line_height(height)
+            .text_color(rgba(0xFFFFFFFF))
+            .rounded_md()
+            .truncate()
+            .child(text),
+    )
+}
+
 /// 全屏透明选窗 / 自选矩形遮罩层：
 /// - 窗口模式：鼠标悬停实时高亮桌面目标窗口并显示标题尺寸，单击立即锁定窗口句柄开始动态跟随录制
 /// - 自选矩形模式：鼠标按下拖拽实时绘制偶数像素对齐选区框，松开即刻开始录制
@@ -63,19 +94,12 @@ impl PickerOverlayView {
         }
     }
 
-    fn current_drag_rect(&self) -> Option<(f32, f32, f32, f32)> {
-        let (Some(a), Some(b)) = (self.drag_start, self.drag_current) else {
-            return None;
-        };
-        let ax = f32::from(a.x);
-        let ay = f32::from(a.y);
-        let bx = f32::from(b.x);
-        let by = f32::from(b.y);
-        let x = ax.min(bx).max(0.0);
-        let y = ay.min(by).max(0.0);
-        let w = (ax - bx).abs();
-        let h = (ay - by).abs();
-        Some((x, y, w, h))
+    fn current_drag_rect(&self) -> Option<Bounds<Pixels>> {
+        let (a, b) = (self.drag_start?, self.drag_current?);
+        Some(Bounds::new(
+            a.min(&b).max(&Point::default()),
+            size((a.x - b.x).abs(), (a.y - b.y).abs()),
+        ))
     }
 
     fn window_at(
@@ -164,13 +188,13 @@ impl PickerOverlayView {
             return;
         }
         self.drag_current = Some(event.position);
-        let Some((lx, ly, lw, lh)) = self.current_drag_rect() else {
+        let Some(bounds) = self.current_drag_rect() else {
             return;
         };
         self.drag_start = None;
         self.drag_current = None;
 
-        if lw < 16.0 || lh < 16.0 {
+        if bounds.size.width < px(16.) || bounds.size.height < px(16.) {
             cx.notify();
             return;
         }
@@ -182,10 +206,9 @@ impl PickerOverlayView {
                 .unwrap_or((0, 1.0))
         };
 
-        let phys_x = (lx * scale).round() as i32;
-        let phys_y = (ly * scale).round() as i32;
-        let phys_w = align_even_dimension((lw * scale).round() as u32, 64);
-        let phys_h = align_even_dimension((lh * scale).round() as u32, 64);
+        let phys_x = (f32::from(bounds.left()) * scale).round() as i32;
+        let phys_y = (f32::from(bounds.top()) * scale).round() as i32;
+        let (phys_w, phys_h) = physical_size(bounds, scale);
 
         self.coord.begin_recording(
             CaptureTarget::Region {
@@ -218,19 +241,12 @@ impl Render for PickerOverlayView {
             self.hovered_window.as_ref().map(|w| {
                 let bounds = picker_bounds(w, window);
                 let (width, height) = physical_size(bounds, window.scale_factor());
-                (
-                    f32::from(bounds.left()),
-                    f32::from(bounds.top()),
-                    f32::from(bounds.size.width),
-                    f32::from(bounds.size.height),
-                    format!("{} ({width}×{height})", w.title),
-                )
+                (bounds, format!("{} ({width}×{height})", w.title))
             })
         } else {
-            self.current_drag_rect().map(|(x, y, w, h)| {
-                let pw = align_even_dimension((w * scale).round() as u32, 64);
-                let ph = align_even_dimension((h * scale).round() as u32, 64);
-                (x, y, w, h, format!("{pw} × {ph} px"))
+            self.current_drag_rect().map(|bounds| {
+                let (pw, ph) = physical_size(bounds, scale);
+                (bounds, format!("{pw} × {ph} px"))
             })
         };
 
@@ -255,46 +271,39 @@ impl Render for PickerOverlayView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_left_down))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_left_up))
-            // 顶部居中操作提示胶囊
-            .child(
-                div().flex().justify_center().w_full().pt_8().child(
-                    div()
-                        .px_4()
-                        .py_2()
-                        .rounded_full()
-                        .bg(rgba(0x14171CEB))
-                        .border_1()
-                        .border_color(rgba(0xFFFFFF29))
-                        .text_xs()
-                        .text_color(rgba(0xF3F4F6FF))
-                        .shadow_lg()
-                        .child(hint_text),
-                ),
-            )
+            .when(self.drag_start.is_none(), |root| {
+                root.child(
+                    div().flex().justify_center().w_full().pt_8().child(
+                        div()
+                            .px_4()
+                            .py_2()
+                            .rounded_full()
+                            .bg(rgba(0x14171CEB))
+                            .border_1()
+                            .border_color(rgba(0xFFFFFF29))
+                            .text_xs()
+                            .text_color(rgba(0xF3F4F6FF))
+                            .shadow_lg()
+                            .child(hint_text),
+                    ),
+                )
+            })
             // 实时高亮框（目标窗口轮廓或用户正在拖拽的自选矩形）
-            .when_some(highlight_box, |root, (bx, by, bw, bh, badge)| {
+            .when_some(highlight_box, |root, (mut bounds, badge)| {
+                bounds.size = bounds.size.max(&size(px(4.), px(4.)));
                 root.child(
                     div()
                         .absolute()
-                        .left(px(bx))
-                        .top(px(by))
-                        .w(px(bw.max(4.0)))
-                        .h(px(bh.max(4.0)))
+                        .left(bounds.left())
+                        .top(bounds.top())
+                        .w(bounds.size.width)
+                        .h(bounds.size.height)
                         .border_2()
                         .border_color(rgba(0xEF4444FF))
                         .bg(rgba(0xEF44441A))
-                        .rounded_md()
-                        .child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .bg(rgba(0xDC2626F2))
-                                .text_xs()
-                                .text_color(rgba(0xFFFFFFFF))
-                                .rounded_br_md()
-                                .child(badge),
-                        ),
+                        .rounded_md(),
                 )
+                .child(size_badge(bounds, badge, window))
             })
     }
 }
