@@ -8,7 +8,8 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_av_foundation::{
-    AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, AVFileTypeMPEG4,
+    AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, AVAssetWriterStatus,
+    AVFileTypeMPEG4,
     AVMediaTypeAudio, AVMediaTypeVideo, AVVideoAverageBitRateKey, AVVideoCodecKey,
     AVVideoCodecTypeH264, AVVideoCompressionPropertiesKey, AVVideoHeightKey, AVVideoWidthKey,
 };
@@ -65,9 +66,33 @@ struct WriterState {
     canvas_w: u32,
     canvas_h: u32,
     finalized: bool,
+    last_video_pts_ns: Option<u64>,
+    write_error: Option<String>,
 }
 
 unsafe impl Send for WriterState {}
+
+impl WriterState {
+    fn writer_error(&self, action: &str) -> anyhow::Error {
+        unsafe {
+            let message = self.writer.error()
+                .map(|e| e.localizedDescription().to_string())
+                .unwrap_or_else(|| format!("status {}", self.writer.status().0));
+            anyhow!("{action}: {message}")
+        }
+    }
+
+    fn append_video(&mut self, buffer: &CVPixelBuffer, pts_ns: u64) -> anyhow::Result<()> {
+        let accepted = unsafe {
+            self.pixel_adaptor.appendPixelBuffer_withPresentationTime(buffer, cmtime_from_ns(pts_ns))
+        };
+        if !accepted {
+            return Err(self.writer_error("视频帧写入失败"));
+        }
+        self.last_video_pts_ns = Some(pts_ns);
+        Ok(())
+    }
+}
 
 /// macOS 原生 `AVAssetWriter` + `VideoToolbox` 硬件 H.264 + AAC 编码器（零 FFmpeg 依赖）
 pub struct MacAvAssetHardwareEncoder {
@@ -180,9 +205,8 @@ impl MacAvAssetHardwareEncoder {
                     Some(&a_settings),
                 );
                 a_in.setExpectsMediaDataInRealTime(true);
-                if writer.canAddInput(&a_in) {
-                    writer.addInput(&a_in);
-                }
+                anyhow::ensure!(writer.canAddInput(&a_in), "AVAssetWriter 拒绝添加 AAC 音频输入");
+                writer.addInput(&a_in);
 
                 let asbd = AudioStreamBasicDescription {
                     sample_rate: TARGET_AUDIO_SAMPLE_RATE as f64,
@@ -211,7 +235,7 @@ impl MacAvAssetHardwareEncoder {
                         desc_out as *mut CMFormatDescription,
                     )))
                 } else {
-                    None
+                    anyhow::bail!("创建音频格式描述失败: OSStatus {status}");
                 };
                 (Some(a_in), fmt_desc)
             } else {
@@ -253,10 +277,28 @@ impl MacAvAssetHardwareEncoder {
                     canvas_w,
                     canvas_h,
                     finalized: false,
+                    last_video_pts_ns: None,
+                    write_error: None,
                 }),
                 output_path: params.output_path,
             })
         }
+    }
+
+    fn write(&self, append: impl FnOnce(&mut WriterState) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        let mut guard = self.inner.lock();
+        if guard.finalized || guard.write_error.is_some() {
+            return Ok(());
+        }
+        let result = if unsafe { guard.writer.status() } == AVAssetWriterStatus::Writing {
+            append(&mut guard)
+        } else {
+            Err(guard.writer_error("AVAssetWriter 已停止写入"))
+        };
+        if let Err(err) = &result {
+            guard.write_error = Some(format!("{err:#}"));
+        }
+        result
     }
 
     /// 零 CPU 拷贝写入 `ScreenCaptureKit` 传来的 GPU `CVImageBuffer`（尺寸变化时自动硬件等比 Letterbox 缩放）
@@ -265,31 +307,23 @@ impl MacAvAssetHardwareEncoder {
         image_buffer: &CVImageBuffer,
         pts_ns: u64,
     ) -> anyhow::Result<()> {
-        let guard = self.inner.lock();
-        if guard.finalized {
-            return Ok(());
-        }
-        unsafe {
+        self.write(|guard| unsafe {
             if !guard.video_input.isReadyForMoreMediaData() {
                 return Ok(());
             }
 
             let src_w = CVPixelBufferGetWidth(image_buffer) as u32;
             let src_h = CVPixelBufferGetHeight(image_buffer) as u32;
-            let pts = cmtime_from_ns(pts_ns);
 
             if src_w == guard.canvas_w && src_h == guard.canvas_h {
-                let _ = guard
-                    .pixel_adaptor
-                    .appendPixelBuffer_withPresentationTime(image_buffer, pts);
-                return Ok(());
+                return guard.append_video(image_buffer, pts_ns);
             }
 
             // 窗口在录制中途被用户拉伸改变尺寸：从编码池取出画布并通过 VTPixelTransferSession 硬件等比缩放
             let Some(pool): Option<Retained<CVPixelBufferPool>> =
                 guard.pixel_adaptor.pixelBufferPool()
             else {
-                return Ok(());
+                anyhow::bail!("视频缩放缓冲池不可用");
             };
             let mut dst_pb_ptr: *mut CVPixelBuffer = std::ptr::null_mut();
             let pool_status = CVPixelBufferPool::create_pixel_buffer(
@@ -298,60 +332,55 @@ impl MacAvAssetHardwareEncoder {
                 NonNull::from(&mut dst_pb_ptr),
             );
             if pool_status != 0 || dst_pb_ptr.is_null() {
-                return Ok(());
+                anyhow::bail!("分配视频缩放缓冲区失败: OSStatus {pool_status}");
             }
             let dst_pb = CFRetained::from_raw(NonNull::new_unchecked(dst_pb_ptr));
-            if guard.vt_transfer.transfer_image(image_buffer, &dst_pb) == 0 {
-                let _ = guard
-                    .pixel_adaptor
-                    .appendPixelBuffer_withPresentationTime(&dst_pb, pts);
-            }
-        }
-        Ok(())
+            let status = guard.vt_transfer.transfer_image(image_buffer, &dst_pb);
+            anyhow::ensure!(status == 0, "缩放视频帧失败: OSStatus {status}");
+            guard.append_video(&dst_pb, pts_ns)
+        })
     }
 
     pub fn finalize(&self) -> anyhow::Result<PathBuf> {
-        let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
-        {
-            let mut guard = self.inner.lock();
-            if guard.finalized {
-                return Ok(self.output_path.clone());
-            }
+        let mut guard = self.inner.lock();
+        if !guard.finalized {
             guard.finalized = true;
-
             unsafe {
-                guard.video_input.markAsFinished();
-                if let Some(ref a_in) = guard.audio_input {
-                    a_in.markAsFinished();
-                }
                 guard.vt_transfer.invalidate();
+                if guard.writer.status() == AVAssetWriterStatus::Writing {
+                    guard.video_input.markAsFinished();
+                    if let Some(ref a_in) = guard.audio_input {
+                        a_in.markAsFinished();
+                    }
 
-                let handler = RcBlock::new(move || {
-                    let _ = done_tx.try_send(());
-                });
-                guard.writer.finishWritingWithCompletionHandler(&handler);
+                    let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+                    let handler = RcBlock::new(move || {
+                        let _ = done_tx.try_send(());
+                    });
+                    guard.writer.finishWritingWithCompletionHandler(&handler);
+                    done_rx.recv_timeout(Duration::from_secs(5))
+                        .context("等待 AVAssetWriter 完成 MP4 封包超时")?;
+                }
             }
         }
-
-        let _ = done_rx
-            .recv_timeout(Duration::from_secs(5))
-            .context("等待 AVAssetWriter 完成 MP4 封包超时");
+        if let Some(err) = &guard.write_error {
+            anyhow::bail!("{err}");
+        }
+        if unsafe { guard.writer.status() } != AVAssetWriterStatus::Completed {
+            return Err(guard.writer_error("AVAssetWriter 封包失败"));
+        }
+        anyhow::ensure!(guard.last_video_pts_ns.is_some(), "没有成功写入任何视频帧");
         Ok(self.output_path.clone())
     }
 }
 
 impl AudioSink for MacAvAssetHardwareEncoder {
     fn write_audio_chunk(&self, chunk: AudioPcmChunk) -> anyhow::Result<()> {
-        let guard = self.inner.lock();
-        if guard.finalized {
-            return Ok(());
-        }
-        let (Some(audio_in), Some(fmt_desc)) = (&guard.audio_input, &guard.audio_format_desc)
-        else {
-            return Ok(());
-        };
-
-        unsafe {
+        self.write(|guard| unsafe {
+            let (Some(audio_in), Some(fmt_desc)) = (&guard.audio_input, &guard.audio_format_desc)
+            else {
+                return Ok(());
+            };
             if !audio_in.isReadyForMoreMediaData() {
                 return Ok(());
             }
@@ -370,7 +399,7 @@ impl AudioSink for MacAvAssetHardwareEncoder {
                 NonNull::from(&mut block_out),
             );
             if status != 0 || block_out.is_null() {
-                return Ok(());
+                anyhow::bail!("分配音频缓冲区失败: OSStatus {status}");
             }
             let block_buf = CFRetained::from_raw(NonNull::new_unchecked(block_out));
             let replace_status = CMBlockBuffer::replace_data_bytes(
@@ -380,7 +409,7 @@ impl AudioSink for MacAvAssetHardwareEncoder {
                 byte_len,
             );
             if replace_status != 0 {
-                return Ok(());
+                anyhow::bail!("填充音频缓冲区失败: OSStatus {replace_status}");
             }
 
             let mut sb_out: *mut CMSampleBuffer = std::ptr::null_mut();
@@ -394,12 +423,15 @@ impl AudioSink for MacAvAssetHardwareEncoder {
                 std::ptr::null(),
                 NonNull::from(&mut sb_out),
             );
-            if sb_status == 0 && !sb_out.is_null() {
-                let sample_buffer = CFRetained::from_raw(NonNull::new_unchecked(sb_out));
-                let _ = audio_in.appendSampleBuffer(&sample_buffer);
+            if sb_status != 0 || sb_out.is_null() {
+                anyhow::bail!("创建音频样本失败: OSStatus {sb_status}");
             }
-        }
-        Ok(())
+            let sample_buffer = CFRetained::from_raw(NonNull::new_unchecked(sb_out));
+            if !audio_in.appendSampleBuffer(&sample_buffer) {
+                return Err(guard.writer_error("音频写入失败"));
+            }
+            Ok(())
+        })
     }
 }
 
