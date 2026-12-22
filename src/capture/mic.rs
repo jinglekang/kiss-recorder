@@ -34,6 +34,10 @@ pub fn enumerate_mic_devices() -> Vec<AudioDeviceEntry> {
 
 /// 枚举系统输出扬声器设备（供高级设置展示系统声音来源）
 pub fn enumerate_system_output_devices() -> Vec<AudioDeviceEntry> {
+    // ScreenCaptureKit captures the system mix without an output endpoint selector.
+    if cfg!(target_os = "macos") {
+        return Vec::new();
+    }
     let host = cpal::default_host();
     let default_id = host.default_output_device().and_then(|d| d.id().ok());
 

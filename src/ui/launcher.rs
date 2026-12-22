@@ -414,7 +414,7 @@ impl Render for LauncherView {
             None
         };
 
-        let sys_audio_dropdown = if advanced_open {
+        let sys_audio_dropdown = if advanced_open && !cfg!(target_os = "macos") {
             Some(self.render_device_dropdown(
                 "系统音源",
                 "select-sys-audio-trigger",
@@ -676,7 +676,7 @@ impl Render for LauncherView {
                         }
                     }))
                     .child(if advanced_open {
-                        "▾ 高级设置（输入/输出设备与目录）"
+                        "▾ 高级设置（音源、帧率与目录）"
                     } else {
                         "▸ 高级设置"
                     }),
@@ -695,6 +695,22 @@ impl Render for LauncherView {
                         .border_color(rgb(0x282C35))
                         .text_xs()
                         .when_some(sys_audio_dropdown, |card, dd| card.child(dd))
+                        .when(cfg!(target_os = "macos"), |card| {
+                            card.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .h(px(28.0))
+                                    .child(
+                                        div()
+                                            .w(px(56.0))
+                                            .text_color(rgb(0x9CA3AF))
+                                            .child("系统音源"),
+                                    )
+                                    .child("系统混音（不区分输出设备）"),
+                            )
+                        })
                         .when_some(mic_dropdown, |card, dd| card.child(dd))
                         .child(
                             div()

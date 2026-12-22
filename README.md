@@ -5,7 +5,7 @@
 ## 核心特性
 
 - **KISS 交互**：启动仅一个大录制按钮、录制范围三选一（全屏 / 窗口 / 自选矩形）以及系统声音与麦克风开关。
-- **零配置音频**：默认直接走操作系统默认输出扬声器（免装虚拟声卡内录）与默认麦克风；展开折叠的“高级设置”可按需切换外设，外设拔出后自动静默回退默认设备。
+- **零配置音频**：Windows 默认录制系统默认输出，可在“高级设置”中切换输出设备。macOS 通过 ScreenCaptureKit 录制系统混音，不区分输出设备。两个平台均可选择麦克风，无需安装虚拟声卡。
 - **防录屏悬浮计时胶囊**：点击开始录制后主面板隐藏，屏幕右上角浮现 `🔴 00:12` 胶囊；支持**自由拖拽**，**鼠标悬停自动展开 `⏸ 暂停` 与 `⏹ 停止`**，且在系统合成器层**完全排除在录屏画面之外**（Windows `WDA_EXCLUDEFROMCAPTURE` / macOS `ScreenCaptureKit excludingWindows`）。
 - **任务栏与托盘同步**：系统托盘/菜单栏图标实时切换录制红点与暂停状态，任务栏（Windows `ITaskbarList3` 叠加角标 / macOS `DockTile` 徽标）同步指示录制态。
 - **单窗口动态跟随**：直接锁定原生窗口句柄（Windows `GraphicsCaptureItem` / macOS `SCContentFilter`），窗口移动或被遮挡均不穿帮；录制中途窗口拉伸变形时由 GPU 硬件（`D3D11 VideoProcessor` / `VTPixelTransferSession`）自动等比居中缩放适配至固定偶数画布。
