@@ -5,7 +5,8 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWA_CLOAKED, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMWA_CLOAKED,
+    DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
     DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -56,12 +57,19 @@ pub fn configure_hud_window(window: &Window) -> Option<u64> {
             | (WS_EX_NOACTIVATE.0 as isize);
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
 
-        // 3. 圆角修饰去除透明 PopUp 残余直角框感
-        let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+        // 3. 仅由 GPUI 绘制胶囊圆角，避免 DWM 给整个透明窗口再画一层外框和阴影。
+        let policy = DWMNCRP_DISABLED;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            (&policy as *const DWMNCRENDERINGPOLICY).cast(),
+            size_of::<DWMNCRENDERINGPOLICY>() as u32,
+        );
+        let corner_pref = DWMWCP_DONOTROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner_pref as *const _ as *const c_void,
+            (&corner_pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
             size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
 

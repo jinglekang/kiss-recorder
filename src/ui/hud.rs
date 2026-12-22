@@ -1,6 +1,6 @@
 use crate::state::RecorderPhase;
 use crate::ui::AppCoordinator;
-use gpui::{Context, MouseButton, Window, div, prelude::*, px, rgba};
+use gpui::{Context, MouseButton, Window, div, prelude::*, px, rgb, rgba};
 
 /// 右上角悬浮计时胶囊视图：
 /// - 底层窗口已注入防录屏穿透隐身（录出的画面绝无此图标）
@@ -49,10 +49,9 @@ impl Render for HudView {
                     .px_2()
                     .gap_1()
                     .rounded_full()
-                    .bg(rgba(0x14171CE6))
+                    .bg(rgb(0x000000))
                     .border_1()
                     .border_color(rgba(0xFFFFFF24))
-                    .shadow_md()
                     .text_color(rgba(0xF9FAFBFF))
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                         if this.is_hovered != *hovered {
