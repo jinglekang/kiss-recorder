@@ -278,7 +278,7 @@ struct SinkState {
     frame_duration_hns: i64,
     fps: u32,
     finalized: bool,
-    has_video: bool,
+    last_video_pts_ns: Option<u64>,
     write_error: Option<String>,
 }
 
@@ -412,7 +412,7 @@ impl WinMfHardwareEncoder {
                     frame_duration_hns,
                     fps,
                     finalized: false,
-                    has_video: false,
+                    last_video_pts_ns: None,
                     write_error: None,
                 }),
                 output_path: params.output_path,
@@ -453,9 +453,15 @@ impl WinMfHardwareEncoder {
         if let Some(err) = &guard.write_error {
             anyhow::bail!("{err}");
         }
-        anyhow::ensure!(guard.has_video, "没有成功写入任何视频帧");
+        anyhow::ensure!(guard.last_video_pts_ns.is_some(), "没有成功写入任何视频帧");
         Ok(self.output_path.clone())
     }
+}
+
+// Anchor slots to the timeline so rounding and late frames never shift subsequent deadlines.
+// Allow a quarter frame of early arrival for jitter in WGC presentation times.
+fn frame_slot(pts_ns: u64, fps: u32) -> u128 {
+    (u128::from(pts_ns) * u128::from(fps) + 250_000_000) / 1_000_000_000
 }
 
 impl SinkState {
@@ -465,6 +471,11 @@ impl SinkState {
         crop_box: Option<RECT>,
         pts_ns: u64,
     ) -> anyhow::Result<()> {
+        if let Some(last) = self.last_video_pts_ns
+            && frame_slot(pts_ns, self.fps) <= frame_slot(last, self.fps)
+        {
+            return Ok(());
+        }
         let nv12_tex = self
             .scaler
             .convert_to_nv12(bgra_texture, crop_box, self.fps)?;
@@ -482,7 +493,7 @@ impl SinkState {
             self.sink_writer
                 .WriteSample(self.video_stream_index, &sample)
                 .context("写入硬件编码视频帧失败")?;
-            self.has_video = true;
+            self.last_video_pts_ns = Some(pts_ns);
         }
         Ok(())
     }
@@ -531,4 +542,23 @@ impl AudioSink for WinMfHardwareEncoder {
 #[inline]
 const fn pack_u32_pair(high: u32, low: u32) -> u64 {
     ((high as u64) << 32) | (low as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_slots_follow_the_selected_rate_without_rounding_drift() {
+        for fps in [30, 60] {
+            let mut slots: Vec<_> = (0..600)
+                .map(|i| frame_slot(i * 10_000_000 / 60 * 100, fps))
+                .collect();
+            slots.dedup();
+            assert_eq!(slots, (0..u128::from(fps) * 10).collect::<Vec<_>>());
+        }
+        assert_eq!(frame_slot(32_000_000, 30), 1);
+        assert_eq!(frame_slot(34_000_000, 30), 1);
+        assert_eq!(frame_slot(3_600_000_000_000, 60), 216_000);
+    }
 }
