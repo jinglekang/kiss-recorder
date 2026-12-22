@@ -1,0 +1,2 @@
+// GPUI loads icon group 1 when registering the window class.
+1 ICON "app.ico"
