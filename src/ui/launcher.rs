@@ -348,7 +348,7 @@ impl Render for LauncherView {
         let coord_fps_30 = self.coord.clone();
         let coord_dir = self.coord.clone();
 
-        let display_dropdown = if display_count > 1 && scope != CaptureScope::Window {
+        let display_dropdown = if display_count > 1 {
             Some(self.render_device_dropdown(
                 "显示器",
                 "select-display-trigger",

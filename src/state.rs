@@ -33,7 +33,7 @@ pub struct AudioDeviceEntry {
 /// 显示器元数据
 #[derive(Clone, Debug, PartialEq)]
 pub struct DisplayInfo {
-    pub id: u32,
+    pub id: u64,
     pub name: String,
     pub x: i32,
     pub y: i32,
@@ -61,7 +61,7 @@ pub struct DesktopWindowInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CaptureTarget {
     Display {
-        display_id: u32,
+        display_id: u64,
         width: u32,
         height: u32,
     },
@@ -72,7 +72,7 @@ pub enum CaptureTarget {
         initial_height: u32,
     },
     Region {
-        display_id: u32,
+        display_id: u64,
         x: i32,
         y: i32,
         width: u32,

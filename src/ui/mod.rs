@@ -112,6 +112,10 @@ impl AppCoordinator {
             st.system_audio_devices = sys_devs;
             st.mic_devices = mic_devs;
             if !displays.is_empty() {
+                let selected = st.current_display().map(|d| d.id);
+                st.prefs.selected_display_index = displays.iter()
+                    .position(|d| Some(d.id) == selected)
+                    .unwrap_or(0);
                 st.displays = displays;
             }
             cx.notify();
@@ -183,10 +187,13 @@ impl AppCoordinator {
         self.open_launcher(cx);
     }
 
+    fn selected_screen(&self, cx: &App) -> Option<Rc<dyn gpui::PlatformDisplay>> {
+        let id = self.state.read(cx).current_display()?.id;
+        cx.displays().into_iter().find(|d| u64::from(d.id()) == id)
+    }
+
     fn open_picker_overlay(&self, cx: &mut App) {
-        let screens = cx.displays();
-        let idx = self.state.read(cx).prefs.selected_display_index;
-        let Some(screen) = screens.get(idx).or_else(|| screens.first()).cloned() else {
+        let Some(screen) = self.selected_screen(cx) else {
             self.cancel_picking(cx);
             return;
         };
@@ -239,9 +246,7 @@ impl AppCoordinator {
     pub fn begin_recording(&self, target: CaptureTarget, cx: &mut App) {
         self.close_picker(cx);
 
-        let screens = cx.displays();
-        let idx = self.state.read(cx).prefs.selected_display_index;
-        let screen_opt = screens.get(idx).or_else(|| screens.first()).cloned();
+        let screen_opt = self.selected_screen(cx);
 
         let hud_size = size(px(HUD_WINDOW_WIDTH), px(HUD_WINDOW_HEIGHT));
         let (display_id_opt, bounds) = if let Some(screen) = screen_opt {

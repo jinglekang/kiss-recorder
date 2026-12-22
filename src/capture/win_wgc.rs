@@ -19,16 +19,14 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint,
-};
+use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -347,37 +345,7 @@ fn create_capture_item_and_crop(
     }
 }
 
-fn resolve_hmonitor(display_index_or_id: u32) -> HMONITOR {
-    struct MonList(Vec<HMONITOR>);
-    unsafe extern "system" fn mon_proc(
-        hmon: HMONITOR,
-        _hdc: HDC,
-        _rc: *mut RECT,
-        lparam: LPARAM,
-    ) -> windows_core::BOOL {
-        unsafe {
-            let list = &mut *(lparam.0 as *mut MonList);
-            list.0.push(hmon);
-            windows_core::BOOL(1)
-        }
-    }
-
-    let mut list = MonList(Vec::new());
-    unsafe {
-        let _ = EnumDisplayMonitors(
-            None,
-            None,
-            Some(mon_proc),
-            LPARAM(&mut list as *mut MonList as isize),
-        );
-        list.0
-            .get(display_index_or_id as usize)
-            .copied()
-            .unwrap_or_else(|| {
-                MonitorFromPoint(
-                    windows::Win32::Foundation::POINT { x: 0, y: 0 },
-                    MONITOR_DEFAULTTOPRIMARY,
-                )
-            })
-    }
+fn resolve_hmonitor(display_id: u64) -> HMONITOR {
+    // GPUI's Windows DisplayId contains the HMONITOR itself.
+    HMONITOR(display_id as *mut core::ffi::c_void)
 }

@@ -321,9 +321,8 @@ fn build_sc_filter(
                 let displays = content.displays();
                 let sc_disp = displays
                     .iter()
-                    .find(|d| d.displayID() == display_id)
-                    .or_else(|| displays.into_iter().next())
-                    .ok_or_else(|| anyhow!("未检测到可用显示器"))?;
+                    .find(|d| u64::from(d.displayID()) == display_id)
+                    .ok_or_else(|| anyhow!("所选显示器已断开"))?;
 
                 // 将右上角 GPUI 悬浮计时胶囊加入 excludingWindows，从源头彻底抹除（无任何残影与阴影）
                 let mut excluded_vec: Vec<Retained<SCWindow>> = Vec::new();

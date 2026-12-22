@@ -3,14 +3,14 @@ use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::ffi::c_void;
 use std::mem::size_of;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWA_CLOAKED, DWMWA_WINDOW_CORNER_PREFERENCE,
     DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-    DeleteObject, GetDC, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    DeleteObject, GetDC, GetMonitorInfoW, HMONITOR, MONITORINFO,
     ReleaseDC,
 };
 use windows::Win32::System::Com::{
@@ -211,19 +211,12 @@ unsafe fn create_badge_hicon(dim: i32, bgra: [u8; 4]) -> Option<HICON> {
 }
 
 pub fn query_display_physical_metrics(
-    origin_x: i32,
-    origin_y: i32,
+    display_id: u64,
     fallback_w: u32,
     fallback_h: u32,
 ) -> (u32, u32, f32) {
     unsafe {
-        let hmon = MonitorFromPoint(
-            POINT {
-                x: origin_x + 16,
-                y: origin_y + 16,
-            },
-            MONITOR_DEFAULTTONEAREST,
-        );
+        let hmon = HMONITOR(display_id as *mut c_void);
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -231,10 +224,12 @@ pub fn query_display_physical_metrics(
         if GetMonitorInfoW(hmon, &mut info).as_bool() {
             let phys_w = (info.rcMonitor.right - info.rcMonitor.left).max(1) as u32;
             let phys_h = (info.rcMonitor.bottom - info.rcMonitor.top).max(1) as u32;
-            let scale = if fallback_w > 0 {
-                (phys_w as f32 / fallback_w as f32).max(1.0)
+            use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+            let (mut x, mut y) = (0, 0);
+            let scale = if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut x, &mut y).is_ok() && x > 0 {
+                x as f32 / 96.0
             } else {
-                1.0
+                phys_w as f32 / fallback_w.max(1) as f32
             };
             return (phys_w, phys_h, scale);
         }

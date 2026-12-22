@@ -61,21 +61,23 @@ pub fn update_taskbar_recording_indicator(
 /// 枚举当前所有连接显示器的物理分辨率与缩放比例
 pub fn enumerate_displays(cx: &gpui::App) -> Vec<DisplayInfo> {
     let mut out = Vec::new();
-    for (idx, disp) in cx.displays().iter().enumerate() {
+    let primary = cx.primary_display().map(|d| d.id());
+    let mut displays = cx.displays();
+    displays.sort_by_key(|d| Some(d.id()) != primary);
+    for (idx, disp) in displays.iter().enumerate() {
         let bounds = disp.bounds();
         // GPUI bounds 为逻辑像素；结合平台原生 API 获取精确物理像素与原生 Display ID
         let logical_w = f32::from(bounds.size.width).round().max(1.0) as u32;
         let logical_h = f32::from(bounds.size.height).round().max(1.0) as u32;
-        let raw_id: u32 = u64::from(disp.id()) as u32;
+        let raw_id = u64::from(disp.id());
 
         #[cfg(target_os = "macos")]
         let (phys_w, phys_h, scale) =
-            macos::query_display_physical_metrics(raw_id, logical_w, logical_h);
+            macos::query_display_physical_metrics(raw_id as u32, logical_w, logical_h);
 
         #[cfg(target_os = "windows")]
         let (phys_w, phys_h, scale) = windows::query_display_physical_metrics(
-            f32::from(bounds.origin.x) as i32,
-            f32::from(bounds.origin.y) as i32,
+            raw_id,
             logical_w,
             logical_h,
         );
