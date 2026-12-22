@@ -129,7 +129,8 @@ impl LauncherView {
         on_select: T,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<T> {
-        let is_open = self.open_dropdown == Some(dropdown_kind);
+        let read_only = options.is_empty();
+        let is_open = !read_only && self.open_dropdown == Some(dropdown_kind);
 
         div()
             .flex()
@@ -155,6 +156,10 @@ impl LauncherView {
                     .child(
                         div()
                             .id(trigger_id)
+                            .role(gpui::Role::ComboBox)
+                            .aria_label(row_title)
+                            .aria_value(current_label.clone())
+                            .aria_expanded(is_open)
                             .flex()
                             .items_center()
                             .justify_between()
@@ -165,29 +170,29 @@ impl LauncherView {
                             .rounded_md()
                             .bg(rgb(0x22262E))
                             .border_1()
-                            .when(is_open, |s| {
-                                s.border_color(rgb(0x3B82F6)).bg(rgb(0x262B36))
+                            .border_color(rgb(0x2F3542))
+                            .when(is_open, |s| s.border_color(rgb(0x3B82F6)).bg(rgb(0x262B36)))
+                            .when(!read_only && !is_open, |s| {
+                                s.hover(|h| h.bg(rgb(0x2A2F3A)).border_color(rgb(0x3F4758)))
                             })
-                            .when(!is_open, |s| {
-                                s.border_color(rgb(0x2F3542))
-                                    .hover(|h| h.bg(rgb(0x2A2F3A)).border_color(rgb(0x3F4758)))
+                            .when(read_only, |s| s.aria_description("只读"))
+                            .when(!read_only, |s| {
+                                s.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_dropdown(dropdown_kind, cx);
+                                }))
                             })
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_dropdown(dropdown_kind, cx);
-                            }))
                             .child(
                                 div()
                                     .flex_1()
                                     .overflow_hidden()
                                     .truncate()
-                                    .text_color(rgb(0xF3F4F6))
+                                    .text_color(rgb(if read_only { 0x9CA3AF } else { FOREGROUND }))
                                     .child(current_label),
                             )
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_color(rgb(0x9CA3AF))
+                                    .text_color(rgb(if read_only { 0x6B7280 } else { 0x9CA3AF }))
                                     .child(if is_open { "▴" } else { "▾" }),
                             ),
                     )
@@ -362,6 +367,7 @@ impl LauncherView {
     }
 
     fn setup_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let authorizing = self.coord.state.read(cx).phase == crate::state::RecorderPhase::Authorizing;
         let (
             scope,
             rec_sys_audio,
@@ -406,35 +412,41 @@ impl LauncherView {
                 })
                 .collect();
 
-            let sys_selected_id = st.prefs.system_audio_device_id.clone();
-            let sys_audio_label: SharedString = match &sys_selected_id {
-                None => "系统默认输出设备".into(),
-                Some(id) => st
-                    .system_audio_devices
-                    .iter()
-                    .find(|d| &d.id == id)
-                    .map(|d| d.name.clone())
-                    .unwrap_or_else(|| "系统默认输出设备".into())
-                    .into(),
-            };
-            let mut sys_audio_options = Vec::with_capacity(st.system_audio_devices.len() + 1);
-            sys_audio_options.push(DropdownOption {
-                id: None,
-                label: "系统默认输出设备（推荐）".into(),
-                selected: sys_selected_id.is_none(),
-            });
-            for dev in &st.system_audio_devices {
-                let title = if dev.is_default {
-                    format!("{} (默认)", dev.name)
-                } else {
-                    dev.name.clone()
+            let (sys_audio_label, sys_audio_options) = if cfg!(target_os = "macos") {
+                // ScreenCaptureKit 只提供系统混音，空选项让同一控件以只读状态显示。
+                ("系统混音（不区分输出设备）".into(), Vec::new())
+            } else {
+                let sys_selected_id = st.prefs.system_audio_device_id.clone();
+                let sys_audio_label: SharedString = match &sys_selected_id {
+                    None => "系统默认输出设备".into(),
+                    Some(id) => st
+                        .system_audio_devices
+                        .iter()
+                        .find(|d| &d.id == id)
+                        .map(|d| d.name.clone())
+                        .unwrap_or_else(|| "系统默认输出设备".into())
+                        .into(),
                 };
+                let mut sys_audio_options = Vec::with_capacity(st.system_audio_devices.len() + 1);
                 sys_audio_options.push(DropdownOption {
-                    id: Some(dev.id.clone()),
-                    label: title.into(),
-                    selected: sys_selected_id.as_deref() == Some(dev.id.as_str()),
+                    id: None,
+                    label: "系统默认输出设备（推荐）".into(),
+                    selected: sys_selected_id.is_none(),
                 });
-            }
+                for dev in &st.system_audio_devices {
+                    let title = if dev.is_default {
+                        format!("{} (默认)", dev.name)
+                    } else {
+                        dev.name.clone()
+                    };
+                    sys_audio_options.push(DropdownOption {
+                        id: Some(dev.id.clone()),
+                        label: title.into(),
+                        selected: sys_selected_id.as_deref() == Some(dev.id.as_str()),
+                    });
+                }
+                (sys_audio_label, sys_audio_options)
+            };
 
             let mic_selected_id = st.prefs.mic_device_id.clone();
             let mic_label: SharedString = match &mic_selected_id {
@@ -527,7 +539,7 @@ impl LauncherView {
             None
         };
 
-        let sys_audio_dropdown = if advanced_open && !cfg!(target_os = "macos") {
+        let sys_audio_dropdown = if advanced_open {
             Some(self.render_device_dropdown(
                 "系统音源",
                 "select-sys-audio-trigger",
@@ -616,19 +628,20 @@ impl LauncherView {
                     .h(px(50.0))
                     .rounded_xl()
                     .bg(rgb(0xDC2626))
-                    .hover(|s| s.bg(rgb(0xEF4444)))
-                    .active(|s| s.bg(rgb(0xB91C1C)))
-                    .cursor_pointer()
-                    .shadow_md()
-                    .on_click(move |_, _, cx| {
-                        coord_rec.trigger_record_flow(cx);
+                    .when(!authorizing, |s| {
+                        s.hover(|s| s.bg(rgb(0xEF4444)))
+                            .active(|s| s.bg(rgb(0xB91C1C)))
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| coord_rec.trigger_record_flow(cx))
                     })
+                    .when(authorizing, |s| s.opacity(0.65))
+                    .shadow_md()
                     .child(div().size(px(12.0)).rounded_full().bg(rgb(0xFFFFFF)))
                     .child(
                         div()
                             .text_base()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("开始录制"),
+                            .child(if authorizing { "等待授权…" } else { "开始录制" }),
                     ),
             )
             // 2. 录制范围三段式选择器（全屏 / 窗口 / 自选矩形）
@@ -708,13 +721,7 @@ impl LauncherView {
                         "toggle-mic",
                         "麦克风",
                         rec_mic,
-                        move |cx| {
-                            coord_mic_toggle.state.update(cx, |st, cx| {
-                                st.prefs.record_mic = !st.prefs.record_mic;
-                                let _ = st.prefs.save();
-                                cx.notify();
-                            });
-                        },
+                        move |cx| coord_mic_toggle.toggle_microphone(cx),
                     )),
             )
             // 4. 录制完成或错误轻提示条
@@ -799,22 +806,6 @@ impl LauncherView {
                         .border_color(rgb(0x282C35))
                         .text_xs()
                         .when_some(sys_audio_dropdown, |card, dd| card.child(dd))
-                        .when(cfg!(target_os = "macos"), |card| {
-                            card.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .h(px(28.0))
-                                    .child(
-                                        div()
-                                            .w(px(56.0))
-                                            .text_color(rgb(0x9CA3AF))
-                                            .child("系统音源"),
-                                    )
-                                    .child("系统混音（不区分输出设备）"),
-                            )
-                        })
                         .when_some(mic_dropdown, |card, dd| card.child(dd))
                         .child(
                             div()

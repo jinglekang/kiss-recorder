@@ -5,6 +5,8 @@ pub mod picker;
 use crate::capture::{mic, start_recording_session};
 use crate::config::{CaptureScope, generate_output_filepath};
 use crate::platform;
+#[cfg(target_os = "macos")]
+use crate::platform::macos::Permission;
 use crate::state::{
     AppState, CaptureEnd, CaptureTarget, ExternalCommand, RecordSessionConfig, RecorderPhase,
 };
@@ -112,6 +114,9 @@ impl AppCoordinator {
     fn remove_window(handle: Option<gpui::AnyWindowHandle>, cx: &mut App) {
         // The current window is borrowed until its event handler returns.
         if let Some(handle) = handle {
+            #[cfg(target_os = "macos")]
+            platform::macos::remove_window(handle, cx);
+            #[cfg(not(target_os = "macos"))]
             cx.defer(move |cx| {
                 if let Err(err) = handle.update(cx, |_, window, _| window.remove_window()) {
                     log::warn!("Failed to close recorder window: {err:#}");
@@ -148,17 +153,86 @@ impl AppCoordinator {
         });
     }
 
-    /// 用户在主面板点击“开始录制”或通过托盘触发录制
-    pub fn trigger_record_flow(&self, cx: &mut App) {
-        let (phase, scope, disp_opt) = {
-            let st = self.state.read(cx);
-            (st.phase, st.prefs.scope, st.current_display().cloned())
-        };
+    fn set_microphone(&self, enabled: bool, cx: &mut App) {
+        self.state.update(cx, |st, cx| {
+            st.prefs.record_mic = enabled;
+            let _ = st.prefs.save();
+            cx.notify();
+        });
+    }
 
-        if phase != RecorderPhase::Idle {
+    fn toggle_microphone(&self, cx: &mut App) {
+        let st = self.state.read(cx);
+        if st.phase != RecorderPhase::Idle {
             return;
         }
+        let enable = !st.prefs.record_mic;
+        #[cfg(target_os = "macos")]
+        if enable && !Permission::Microphone.is_granted() {
+            self.request_permission(Permission::Microphone, cx);
+            return;
+        }
+        self.set_microphone(enable, cx);
+    }
 
+    #[cfg(target_os = "macos")]
+    fn request_permission(&self, permission: Permission, cx: &mut App) {
+        self.state.update(cx, |st, cx| {
+            st.phase = RecorderPhase::Authorizing;
+            cx.notify();
+        });
+        // 从托盘发起时，用户可能已关闭主面板。
+        self.open_launcher(cx);
+        let coord = self.clone();
+        cx.spawn(async move |cx| {
+            let granted = permission.request(cx).await;
+            let launcher = cx.update(|cx| coord.state.read(cx).launcher_window);
+            if !granted && let Some(handle) = launcher {
+                permission.show_settings_prompt(handle, cx).await;
+            }
+            cx.update(|cx| {
+                coord.state.update(cx, |st, cx| {
+                    st.phase = RecorderPhase::Idle;
+                    cx.notify();
+                });
+                if !granted || !launcher.is_some_and(|h| cx.windows().contains(&h)) {
+                    return;
+                }
+                match permission {
+                    Permission::Screen => coord.start_record_flow(cx),
+                    Permission::Microphone => coord.set_microphone(true, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 按钮、快捷键和托盘共用授权入口，在隐藏主面板和打开选区前检查。
+    pub fn trigger_record_flow(&self, cx: &mut App) {
+        if self.state.read(cx).phase != RecorderPhase::Idle {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if !Permission::Screen.is_granted() {
+            self.request_permission(Permission::Screen, cx);
+            return;
+        }
+        self.start_record_flow(cx);
+    }
+
+    fn start_record_flow(&self, cx: &mut App) {
+        #[cfg(target_os = "macos")]
+        if self.state.read(cx).prefs.record_mic && !Permission::Microphone.is_granted() {
+            self.set_microphone(false, cx);
+            self.state.update(cx, |st, cx| {
+                st.error_message = Some("麦克风权限已失效，请重新开启麦克风或直接录制。".into());
+                cx.notify();
+            });
+            self.open_launcher(cx);
+            return;
+        }
+        let st = self.state.read(cx);
+        let (scope, disp_opt) = (st.prefs.scope, st.current_display().cloned());
         self.state.update(cx, |st, _| {
             st.error_message = None;
             st.status_message = None;
@@ -554,7 +628,9 @@ impl AppCoordinator {
                     RecorderPhase::PickingWindow | RecorderPhase::PickingRegion => {
                         self.cancel_picking(cx)
                     }
-                    RecorderPhase::Starting | RecorderPhase::Finalizing => {}
+                    RecorderPhase::Authorizing
+                    | RecorderPhase::Starting
+                    | RecorderPhase::Finalizing => {}
                 }
             }
             ExternalCommand::PauseOrResumeToggle => self.toggle_pause_resume(cx),

@@ -2773,6 +2773,7 @@ name = "kiss-recorder"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "block2 0.6.2",
  "chrono",
  "cpal",
@@ -2793,6 +2794,7 @@ dependencies = [
  "objc2-core-media",
  "objc2-core-video",
  "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
  "objc2-screen-capture-kit",
  "objc2-video-toolbox",
  "parking_lot",

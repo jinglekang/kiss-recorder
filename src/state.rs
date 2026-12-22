@@ -11,6 +11,8 @@ use std::time::Duration;
 pub enum RecorderPhase {
     /// 空闲态：主控小面板可见，托盘为常规图标
     Idle,
+    /// 等待系统授权期间，禁止重入录制和麦克风开关。
+    Authorizing,
     /// 窗口点选遮罩激活中
     PickingWindow,
     /// 矩形拖拽遮罩激活中
@@ -180,6 +182,11 @@ impl AppState {
         mic_devices: Vec<AudioDeviceEntry>,
     ) -> Self {
         let mut prefs = prefs;
+        // 恢复已开启的开关时只检查现有权限，首次申请留给用户点击。
+        #[cfg(target_os = "macos")]
+        if prefs.record_mic && !crate::platform::macos::Permission::Microphone.is_granted() {
+            prefs.record_mic = false;
+        }
         // KISS 容错：若上次选中的外接音频/麦克风设备已拔出，自动静默回退至系统默认（None）
         if let Some(ref id) = prefs.system_audio_device_id
             && !system_audio_devices.iter().any(|d| &d.id == id)

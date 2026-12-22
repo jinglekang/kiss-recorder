@@ -1,10 +1,10 @@
 use crate::state::DesktopWindowInfo;
-use gpui::Window;
+use gpui::{AnyWindowHandle, App, TaskExt, Window};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
-    NSApplication, NSColor, NSStatusWindowLevel, NSView, NSWindow, NSWindowCollectionBehavior,
-    NSWindowSharingType,
+    NSApplication, NSColor, NSStatusWindowLevel, NSView, NSWindow, NSWindowAnimationBehavior,
+    NSWindowCollectionBehavior, NSWindowSharingType,
 };
 use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFString, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
@@ -13,6 +13,9 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::NSString;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+mod permissions;
+pub(crate) use permissions::Permission;
 
 fn extract_ns_window(window: &Window) -> Option<Retained<NSWindow>> {
     let handle = HasWindowHandle::window_handle(window).ok()?;
@@ -26,6 +29,23 @@ fn extract_ns_window(window: &Window) -> Option<Retained<NSWindow>> {
         },
         _ => None,
     }
+}
+
+pub(crate) fn remove_window(handle: AnyWindowHandle, cx: &App) {
+    cx.spawn(async move |cx| {
+        let Some(ns_window) = handle.update(cx, |_, window, _| extract_ns_window(window))? else {
+            return handle.update(cx, |_, window, _| window.remove_window());
+        };
+        // 直接隐藏，避免录制开始时仍显示选区的淡出动画。
+        ns_window.setAnimationBehavior(NSWindowAnimationBehavior::None);
+        ns_window.orderOut(None);
+        // 先让 AppKit 解除 nextResponder 监听，再由原生 close 回调移除
+        // GPUI 窗口。否则 AccessKit 0.26 会过早还原 NSView 的类，引发异常。
+        objc2_quartz_core::CATransaction::flush();
+        ns_window.close();
+        Ok(())
+    })
+    .detach_and_log_err(cx);
 }
 
 pub(crate) fn configure_launcher_titlebar(window: &Window, background: u32) {
