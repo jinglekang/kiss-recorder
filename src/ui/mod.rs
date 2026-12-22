@@ -16,9 +16,9 @@ use gpui::{
 };
 use std::rc::Rc;
 
-pub const LAUNCHER_WIDTH: f32 = 336.0;
+pub const LAUNCHER_WIDTH: f32 = 344.0;
 pub const LAUNCHER_HEIGHT_COLLAPSED: f32 = 252.0;
-pub const LAUNCHER_HEIGHT_EXPANDED: f32 = 416.0;
+pub const LAUNCHER_HEIGHT_EXPANDED: f32 = 440.0;
 
 pub const HUD_WINDOW_WIDTH: f32 = 192.0;
 pub const HUD_WINDOW_HEIGHT: f32 = 46.0;

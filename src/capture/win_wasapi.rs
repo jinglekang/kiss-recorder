@@ -93,7 +93,8 @@ unsafe fn resolve_render_endpoint(
 ) -> anyhow::Result<IMMDevice> {
     unsafe {
         if let Some(raw_id) = preferred_id {
-            let h_id = HSTRING::from(raw_id);
+            let endpoint_id = raw_id.strip_prefix("wasapi:").unwrap_or(raw_id);
+            let h_id = HSTRING::from(endpoint_id);
             if let Ok(dev) = enumerator.GetDevice(&h_id) {
                 return Ok(dev);
             }

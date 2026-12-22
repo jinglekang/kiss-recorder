@@ -3,130 +3,422 @@ use crate::platform;
 use crate::ui::{
     AppCoordinator, LAUNCHER_HEIGHT_COLLAPSED, LAUNCHER_HEIGHT_EXPANDED, LAUNCHER_WIDTH,
 };
-use gpui::{Context, SharedString, Window, div, prelude::*, px, rgb, size};
+use gpui::{
+    Anchor, App, Context, MouseButton, SharedString, Window, anchored, deferred, div, point,
+    prelude::*, px, rgb, rgba, size,
+};
 
-/// 极简主控小面板：一个大录制按钮 + 录制范围切换 + 系统音/麦克风开关 + 折叠高级设置
+/// 当前展开的下拉菜单标识
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveDropdown {
+    SystemAudio,
+    Microphone,
+    Display,
+}
+
+/// 下拉框单条选项
+struct DropdownOption {
+    id: Option<String>,
+    label: SharedString,
+    selected: bool,
+}
+
+/// 极简主控小面板：一个大录制按钮 + 录制范围切换 + 系统音/麦克风开关 + 折叠高级设置（带原生悬浮下拉框）
 pub struct LauncherView {
     coord: AppCoordinator,
+    open_dropdown: Option<ActiveDropdown>,
 }
 
 impl LauncherView {
     pub fn new(coord: AppCoordinator) -> Self {
-        Self { coord }
+        Self {
+            coord,
+            open_dropdown: None,
+        }
     }
 
-    fn cycle_system_audio_device(&self, cx: &mut App) {
-        self.coord.state.update(cx, |st, cx| {
-            if st.system_audio_devices.is_empty() {
-                st.prefs.system_audio_device_id = None;
-            } else {
-                match &st.prefs.system_audio_device_id {
-                    None => {
-                        st.prefs.system_audio_device_id =
-                            Some(st.system_audio_devices[0].id.clone());
-                    }
-                    Some(curr) => {
-                        let pos = st
-                            .system_audio_devices
-                            .iter()
-                            .position(|d| &d.id == curr);
-                        match pos {
-                            Some(i) if i + 1 < st.system_audio_devices.len() => {
-                                st.prefs.system_audio_device_id =
-                                    Some(st.system_audio_devices[i + 1].id.clone());
-                            }
-                            _ => st.prefs.system_audio_device_id = None, // 回到系统默认
-                        }
-                    }
-                }
-            }
-            let _ = st.prefs.save();
-            cx.notify();
-        });
+    fn toggle_dropdown(&mut self, target: ActiveDropdown, cx: &mut Context<Self>) {
+        if self.open_dropdown == Some(target) {
+            self.open_dropdown = None;
+        } else {
+            self.coord.refresh_devices(cx);
+            self.open_dropdown = Some(target);
+        }
+        cx.notify();
     }
 
-    fn cycle_mic_device(&self, cx: &mut App) {
-        self.coord.state.update(cx, |st, cx| {
-            if st.mic_devices.is_empty() {
-                st.prefs.mic_device_id = None;
-            } else {
-                match &st.prefs.mic_device_id {
-                    None => {
-                        st.prefs.mic_device_id = Some(st.mic_devices[0].id.clone());
-                    }
-                    Some(curr) => {
-                        let pos = st.mic_devices.iter().position(|d| &d.id == curr);
-                        match pos {
-                            Some(i) if i + 1 < st.mic_devices.len() => {
-                                st.prefs.mic_device_id = Some(st.mic_devices[i + 1].id.clone());
-                            }
-                            _ => st.prefs.mic_device_id = None, // 回到系统默认
-                        }
-                    }
-                }
-            }
-            let _ = st.prefs.save();
+    fn close_dropdown(&mut self, cx: &mut Context<Self>) {
+        if self.open_dropdown.is_some() {
+            self.open_dropdown = None;
             cx.notify();
-        });
+        }
+    }
+
+    /// 渲染带悬浮弹层与滚轮支持的下拉选择框
+    fn render_device_dropdown<
+        T: Fn(&mut Self, Option<String>, &mut Context<Self>) + Clone + 'static,
+    >(
+        &self,
+        row_title: &'static str,
+        trigger_id: &'static str,
+        menu_scroll_id: &'static str,
+        dropdown_kind: ActiveDropdown,
+        current_label: SharedString,
+        options: Vec<DropdownOption>,
+        on_select: T,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<T> {
+        let is_open = self.open_dropdown == Some(dropdown_kind);
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .w_full()
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(56.0))
+                    .text_color(rgb(0x9CA3AF))
+                    .child(row_title),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    // 下拉触发框本体
+                    .child(
+                        div()
+                            .id(trigger_id)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .w_full()
+                            .h(px(28.0))
+                            .px_2()
+                            .rounded_md()
+                            .bg(rgb(0x22262E))
+                            .border_1()
+                            .when(is_open, |s| {
+                                s.border_color(rgb(0x3B82F6)).bg(rgb(0x262B36))
+                            })
+                            .when(!is_open, |s| {
+                                s.border_color(rgb(0x2F3542))
+                                    .hover(|h| h.bg(rgb(0x2A2F3A)).border_color(rgb(0x3F4758)))
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_dropdown(dropdown_kind, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .truncate()
+                                    .text_color(rgb(0xF3F4F6))
+                                    .child(current_label),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(rgb(0x9CA3AF))
+                                    .child(if is_open { "▴" } else { "▾" }),
+                            ),
+                    )
+                    // 悬浮下拉选项弹层（通过 deferred 置于顶层绘制，anchored 自动贴边防裁切）
+                    .when(is_open, |wrap| {
+                        let menu_items =
+                            options.into_iter().enumerate().map(|(idx, opt)| {
+                                let on_pick = on_select.clone();
+                                let chosen_id = opt.id;
+                                let is_sel = opt.selected;
+                                div()
+                                    .id((menu_scroll_id, idx))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .w_full()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .when(is_sel, |s| {
+                                        s.bg(rgb(0x1E3A5F)).text_color(rgb(0xFFFFFF))
+                                    })
+                                    .when(!is_sel, |s| {
+                                        s.text_color(rgb(0xE5E7EB))
+                                            .hover(|h| h.bg(rgb(0x2B313E)))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        on_pick(this, chosen_id.clone(), cx);
+                                        this.open_dropdown = None;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .w(px(12.0))
+                                            .text_color(rgb(0x60A5FA))
+                                            .child(if is_sel { "✓" } else { "" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .truncate()
+                                            .child(opt.label),
+                                    )
+                            });
+
+                        wrap.child(
+                            deferred(
+                                anchored()
+                                    .anchor(Anchor::TopLeft)
+                                    .offset(point(px(0.0), px(4.0)))
+                                    .snap_to_window_with_margin(px(10.0))
+                                    .child(
+                                        div()
+                                            .id(menu_scroll_id)
+                                            .occlude()
+                                            .flex()
+                                            .flex_col()
+                                            .w(px(236.0))
+                                            .max_h(px(164.0))
+                                            .overflow_y_scroll()
+                                            .p_1()
+                                            .gap_0p5()
+                                            .rounded_lg()
+                                            .bg(rgb(0x1D2129))
+                                            .border_1()
+                                            .border_color(rgb(0x3B4252))
+                                            .shadow_lg()
+                                            .text_xs()
+                                            .children(menu_items),
+                                    ),
+                            )
+                            .with_priority(10),
+                        )
+                    }),
+            )
     }
 }
 
-use gpui::App;
-
 impl Render for LauncherView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let st = self.coord.state.read(cx);
-        let scope = st.prefs.scope;
-        let rec_sys_audio = st.prefs.record_system_audio;
-        let rec_mic = st.prefs.record_mic;
-        let fps = st.prefs.fps;
-        let advanced_open = st.advanced_open;
-        let display_count = st.displays.len();
-        let current_display_label: SharedString = st
-            .current_display()
-            .map(|d| d.name.clone())
-            .unwrap_or_else(|| "默认屏幕".into())
-            .into();
-
-        let sys_audio_label: SharedString = match &st.prefs.system_audio_device_id {
-            None => "系统默认输出设备".into(),
-            Some(id) => st
-                .system_audio_devices
-                .iter()
-                .find(|d| &d.id == id)
+        let (
+            scope,
+            rec_sys_audio,
+            rec_mic,
+            fps,
+            advanced_open,
+            display_count,
+            selected_display_idx,
+            current_display_label,
+            display_options,
+            sys_audio_label,
+            sys_audio_options,
+            mic_label,
+            mic_options,
+            output_dir_display,
+            status_msg,
+            error_msg,
+            last_saved,
+        ) = {
+            let st = self.coord.state.read(cx);
+            let scope = st.prefs.scope;
+            let rec_sys_audio = st.prefs.record_system_audio;
+            let rec_mic = st.prefs.record_mic;
+            let fps = st.prefs.fps;
+            let advanced_open = st.advanced_open;
+            let display_count = st.displays.len();
+            let selected_display_idx = st.prefs.selected_display_index;
+            let current_display_label: SharedString = st
+                .current_display()
                 .map(|d| d.name.clone())
-                .unwrap_or_else(|| "系统默认输出设备".into())
-                .into(),
+                .unwrap_or_else(|| "默认屏幕".into())
+                .into();
+
+            let display_options: Vec<DropdownOption> = st
+                .displays
+                .iter()
+                .enumerate()
+                .map(|(i, d)| DropdownOption {
+                    id: Some(i.to_string()),
+                    label: d.name.clone().into(),
+                    selected: i == selected_display_idx,
+                })
+                .collect();
+
+            let sys_selected_id = st.prefs.system_audio_device_id.clone();
+            let sys_audio_label: SharedString = match &sys_selected_id {
+                None => "系统默认输出设备".into(),
+                Some(id) => st
+                    .system_audio_devices
+                    .iter()
+                    .find(|d| &d.id == id)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| "系统默认输出设备".into())
+                    .into(),
+            };
+            let mut sys_audio_options = Vec::with_capacity(st.system_audio_devices.len() + 1);
+            sys_audio_options.push(DropdownOption {
+                id: None,
+                label: "系统默认输出设备（推荐）".into(),
+                selected: sys_selected_id.is_none(),
+            });
+            for dev in &st.system_audio_devices {
+                let title = if dev.is_default {
+                    format!("{} (默认)", dev.name)
+                } else {
+                    dev.name.clone()
+                };
+                sys_audio_options.push(DropdownOption {
+                    id: Some(dev.id.clone()),
+                    label: title.into(),
+                    selected: sys_selected_id.as_deref() == Some(dev.id.as_str()),
+                });
+            }
+
+            let mic_selected_id = st.prefs.mic_device_id.clone();
+            let mic_label: SharedString = match &mic_selected_id {
+                None => "系统默认输入设备".into(),
+                Some(id) => st
+                    .mic_devices
+                    .iter()
+                    .find(|d| &d.id == id)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| "系统默认输入设备".into())
+                    .into(),
+            };
+            let mut mic_options = Vec::with_capacity(st.mic_devices.len() + 1);
+            mic_options.push(DropdownOption {
+                id: None,
+                label: "系统默认输入设备（推荐）".into(),
+                selected: mic_selected_id.is_none(),
+            });
+            for dev in &st.mic_devices {
+                let title = if dev.is_default {
+                    format!("{} (默认)", dev.name)
+                } else {
+                    dev.name.clone()
+                };
+                mic_options.push(DropdownOption {
+                    id: Some(dev.id.clone()),
+                    label: title.into(),
+                    selected: mic_selected_id.as_deref() == Some(dev.id.as_str()),
+                });
+            }
+
+            (
+                scope,
+                rec_sys_audio,
+                rec_mic,
+                fps,
+                advanced_open,
+                display_count,
+                selected_display_idx,
+                current_display_label,
+                display_options,
+                sys_audio_label,
+                sys_audio_options,
+                mic_label,
+                mic_options,
+                SharedString::from(st.prefs.output_dir.display().to_string()),
+                st.status_message.clone(),
+                st.error_message.clone(),
+                st.last_saved_path.clone(),
+            )
         };
 
-        let mic_label: SharedString = match &st.prefs.mic_device_id {
-            None => "系统默认输入设备".into(),
-            Some(id) => st
-                .mic_devices
-                .iter()
-                .find(|d| &d.id == id)
-                .map(|d| d.name.clone())
-                .unwrap_or_else(|| "系统默认输入设备".into())
-                .into(),
-        };
-
-        let output_dir_display: SharedString = st.prefs.output_dir.display().to_string().into();
-        let status_msg = st.status_message.clone();
-        let error_msg = st.error_message.clone();
-        let last_saved = st.last_saved_path.clone();
+        let _ = selected_display_idx;
+        let has_open_dropdown = self.open_dropdown.is_some();
 
         let coord_rec = self.coord.clone();
         let coord_scope_full = self.coord.clone();
         let coord_scope_win = self.coord.clone();
         let coord_scope_reg = self.coord.clone();
-        let coord_disp = self.coord.clone();
         let coord_sys_toggle = self.coord.clone();
         let coord_mic_toggle = self.coord.clone();
-        let coord_adv = self.coord.clone();
-        let coord_fps = self.coord.clone();
+        let coord_fps_60 = self.coord.clone();
+        let coord_fps_30 = self.coord.clone();
         let coord_dir = self.coord.clone();
 
+        let display_dropdown = if display_count > 1 && scope != CaptureScope::Window {
+            Some(self.render_device_dropdown(
+                "显示器",
+                "select-display-trigger",
+                "select-display-menu",
+                ActiveDropdown::Display,
+                current_display_label,
+                display_options,
+                |this, chosen, cx| {
+                    if let Some(idx_str) = chosen
+                        && let Ok(idx) = idx_str.parse::<usize>()
+                    {
+                        this.coord.state.update(cx, |st, cx| {
+                            if idx < st.displays.len() {
+                                st.prefs.selected_display_index = idx;
+                                let _ = st.prefs.save();
+                            }
+                            cx.notify();
+                        });
+                    }
+                },
+                cx,
+            ))
+        } else {
+            None
+        };
+
+        let sys_audio_dropdown = if advanced_open {
+            Some(self.render_device_dropdown(
+                "系统音源",
+                "select-sys-audio-trigger",
+                "select-sys-audio-menu",
+                ActiveDropdown::SystemAudio,
+                sys_audio_label,
+                sys_audio_options,
+                |this, chosen_device_id, cx| {
+                    this.coord.state.update(cx, |st, cx| {
+                        st.prefs.system_audio_device_id = chosen_device_id;
+                        let _ = st.prefs.save();
+                        cx.notify();
+                    });
+                },
+                cx,
+            ))
+        } else {
+            None
+        };
+
+        let mic_dropdown = if advanced_open {
+            Some(self.render_device_dropdown(
+                "麦克风源",
+                "select-mic-trigger",
+                "select-mic-menu",
+                ActiveDropdown::Microphone,
+                mic_label,
+                mic_options,
+                |this, chosen_device_id, cx| {
+                    this.coord.state.update(cx, |st, cx| {
+                        st.prefs.mic_device_id = chosen_device_id;
+                        let _ = st.prefs.save();
+                        cx.notify();
+                    });
+                },
+                cx,
+            ))
+        } else {
+            None
+        };
+
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -136,6 +428,32 @@ impl Render for LauncherView {
             .pt_4()
             .pb_3()
             .gap_3()
+            // 当任一下拉框打开时，挂载全窗口透明遮罩拦截外部点击以自动收起菜单
+            .when(has_open_dropdown, |root| {
+                root.child(
+                    deferred(
+                        div()
+                            .id("dropdown-click-outside-backdrop")
+                            .occlude()
+                            .absolute()
+                            .inset_0()
+                            .bg(rgba(0x00000001))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.close_dropdown(cx);
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, _, _, cx| {
+                                    this.close_dropdown(cx);
+                                }),
+                            ),
+                    )
+                    .with_priority(5),
+                )
+            })
             // 1. 中心主录制按钮
             .child(
                 div()
@@ -155,12 +473,7 @@ impl Render for LauncherView {
                     .on_click(move |_, _, cx| {
                         coord_rec.trigger_record_flow(cx);
                     })
-                    .child(
-                        div()
-                            .size(px(12.0))
-                            .rounded_full()
-                            .bg(rgb(0xFFFFFF)),
-                    )
+                    .child(div().size(px(12.0)).rounded_full().bg(rgb(0xFFFFFF)))
                     .child(
                         div()
                             .text_base()
@@ -215,36 +528,9 @@ impl Render for LauncherView {
                                 },
                             )),
                     )
-                    // 多显示器场景下才显示切屏小条（单屏保持极致简洁完全不显示）
-                    .when(display_count > 1 && scope != CaptureScope::Window, |el| {
-                        el.child(
-                            div()
-                                .id("btn-cycle-display")
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(rgb(0x1A1D24))
-                                .hover(|s| s.bg(rgb(0x252932)))
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(rgb(0x9CA3AF))
-                                .on_click(move |_, _, cx| {
-                                    coord_disp.state.update(cx, |st, cx| {
-                                        if !st.displays.is_empty() {
-                                            st.prefs.selected_display_index =
-                                                (st.prefs.selected_display_index + 1)
-                                                    % st.displays.len();
-                                            let _ = st.prefs.save();
-                                        }
-                                        cx.notify();
-                                    });
-                                })
-                                .child(current_display_label)
-                                .child("切换屏幕 ↻"),
-                        )
+                    // 多显示器场景下提供屏幕下拉框（单屏自动隐藏）
+                    .when_some(display_dropdown, |el, dd| {
+                        el.child(div().pt_1().text_xs().child(dd))
                     }),
             )
             // 3. 系统声音 & 麦克风并列极简开关
@@ -279,7 +565,7 @@ impl Render for LauncherView {
                         },
                     )),
             )
-            // 4. 录制完成或错误轻提示条（点击可直接定位刚录完的 MP4 文件）
+            // 4. 录制完成或错误轻提示条
             .when_some(error_msg, |el, msg| {
                 el.child(
                     div()
@@ -316,7 +602,7 @@ impl Render for LauncherView {
                         .child("查看 ↗"),
                 )
             })
-            // 5. 折叠式“高级设置”（默认隐藏，不干扰日常一键开录）
+            // 5. 折叠式“高级设置”（默认隐藏）
             .child(
                 div()
                     .id("btn-toggle-advanced")
@@ -328,21 +614,22 @@ impl Render for LauncherView {
                     .text_xs()
                     .text_color(rgb(0x9CA3AF))
                     .hover(|s| s.text_color(rgb(0xE5E7EB)))
-                    .on_click(move |_, window, cx| {
-                        let now_open = coord_adv.state.update(cx, |st, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_dropdown = None;
+                        let now_open = this.coord.state.update(cx, |st, cx| {
                             st.advanced_open = !st.advanced_open;
                             cx.notify();
                             st.advanced_open
                         });
                         if now_open {
-                            coord_adv.refresh_devices(cx);
+                            this.coord.refresh_devices(cx);
                             window.resize(size(px(LAUNCHER_WIDTH), px(LAUNCHER_HEIGHT_EXPANDED)));
                         } else {
                             window.resize(size(px(LAUNCHER_WIDTH), px(LAUNCHER_HEIGHT_COLLAPSED)));
                         }
-                    })
+                    }))
                     .child(if advanced_open {
-                        "▾ 高级设置（音频设备与目录）"
+                        "▾ 高级设置（输入/输出设备与目录）"
                     } else {
                         "▸ 高级设置"
                     }),
@@ -353,78 +640,115 @@ impl Render for LauncherView {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .p_2()
+                        .p_2p5()
                         .rounded_lg()
                         .bg(rgb(0x1A1D23))
                         .border_1()
                         .border_color(rgb(0x282C35))
                         .text_xs()
-                        .child(device_selector_row(
-                            "row-sys-dev",
-                            "系统音源",
-                            sys_audio_label,
-                            cx.listener(|this, _, _, cx| {
-                                this.cycle_system_audio_device(cx);
-                            }),
-                        ))
-                        .child(device_selector_row(
-                            "row-mic-dev",
-                            "麦克风源",
-                            mic_label,
-                            cx.listener(|this, _, _, cx| {
-                                this.cycle_mic_device(cx);
-                            }),
-                        ))
+                        .when_some(sys_audio_dropdown, |card, dd| card.child(dd))
+                        .when_some(mic_dropdown, |card, dd| card.child(dd))
                         .child(
                             div()
-                                .id("row-fps")
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(rgb(0x22262E))
-                                .hover(|s| s.bg(rgb(0x2C313C)))
-                                .cursor_pointer()
-                                .on_click(move |_, _, cx| {
-                                    coord_fps.state.update(cx, |st, cx| {
-                                        st.prefs.fps = if st.prefs.fps == 60 { 30 } else { 60 };
-                                        let _ = st.prefs.save();
-                                        cx.notify();
-                                    });
-                                })
-                                .child(div().text_color(rgb(0x9CA3AF)).child("录制帧率"))
+                                .gap_2()
+                                .w_full()
                                 .child(
                                     div()
-                                        .text_color(rgb(0xF3F4F6))
-                                        .child(format!("{fps} FPS ⇄")),
+                                        .flex_none()
+                                        .w(px(56.0))
+                                        .text_color(rgb(0x9CA3AF))
+                                        .child("录制帧率"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .p_0p5()
+                                        .gap_1()
+                                        .rounded_md()
+                                        .bg(rgb(0x22262E))
+                                        .border_1()
+                                        .border_color(rgb(0x2F3542))
+                                        .child(scope_tab_button(
+                                            "fps-60",
+                                            "60 FPS",
+                                            fps == 60,
+                                            move |cx| {
+                                                coord_fps_60.state.update(cx, |st, cx| {
+                                                    st.prefs.fps = 60;
+                                                    let _ = st.prefs.save();
+                                                    cx.notify();
+                                                });
+                                            },
+                                        ))
+                                        .child(scope_tab_button(
+                                            "fps-30",
+                                            "30 FPS",
+                                            fps == 30,
+                                            move |cx| {
+                                                coord_fps_30.state.update(cx, |st, cx| {
+                                                    st.prefs.fps = 30;
+                                                    let _ = st.prefs.save();
+                                                    cx.notify();
+                                                });
+                                            },
+                                        )),
                                 ),
                         )
                         .child(
                             div()
-                                .id("row-output-dir")
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(rgb(0x22262E))
-                                .hover(|s| s.bg(rgb(0x2C313C)))
-                                .cursor_pointer()
-                                .on_click(move |_, _, cx| {
-                                    let dir = coord_dir.state.read(cx).prefs.output_dir.clone();
-                                    let _ = std::fs::create_dir_all(&dir);
-                                    platform::reveal_in_file_manager(&dir);
-                                })
+                                .gap_2()
+                                .w_full()
                                 .child(
                                     div()
-                                        .overflow_hidden()
+                                        .flex_none()
+                                        .w(px(56.0))
                                         .text_color(rgb(0x9CA3AF))
-                                        .child(output_dir_display),
+                                        .child("保存目录"),
                                 )
-                                .child(div().text_color(rgb(0x60A5FA)).child("打开")),
+                                .child(
+                                    div()
+                                        .id("row-output-dir")
+                                        .flex_1()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .h(px(28.0))
+                                        .px_2()
+                                        .rounded_md()
+                                        .bg(rgb(0x22262E))
+                                        .border_1()
+                                        .border_color(rgb(0x2F3542))
+                                        .hover(|s| s.bg(rgb(0x2A2F3A)))
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, cx| {
+                                            let dir =
+                                                coord_dir.state.read(cx).prefs.output_dir.clone();
+                                            let _ = std::fs::create_dir_all(&dir);
+                                            platform::reveal_in_file_manager(&dir);
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .truncate()
+                                                .text_color(rgb(0xD1D5DB))
+                                                .child(output_dir_display),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_color(rgb(0x60A5FA))
+                                                .child("打开"),
+                                        ),
+                                ),
                         ),
                 )
             })
@@ -491,33 +815,5 @@ fn toggle_pill(
                 .size(px(8.0))
                 .rounded_full()
                 .bg(if enabled { rgb(0x3B82F6) } else { rgb(0x4B5563) }),
-        )
-}
-
-fn device_selector_row(
-    id: &'static str,
-    title: &'static str,
-    value: SharedString,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .bg(rgb(0x22262E))
-        .hover(|s| s.bg(rgb(0x2C313C)))
-        .cursor_pointer()
-        .on_click(on_click)
-        .child(div().flex_none().text_color(rgb(0x9CA3AF)).child(title))
-        .child(
-            div()
-                .overflow_hidden()
-                .text_color(rgb(0xF3F4F6))
-                .child(format!("{value} ▾")),
         )
 }
