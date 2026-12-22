@@ -4,7 +4,7 @@ use crate::config::{align_even_dimension, recommended_video_bitrate};
 use crate::media::clock::RecordingClock;
 use crate::media::encoder::EncoderInitParams;
 use crate::media::heartbeat::VideoHeartbeat;
-use crate::media::mixer::RealtimeAudioMixer;
+use crate::media::mixer::{AudioMeter, RealtimeAudioMixer};
 use crate::media::win_mf::WinMfHardwareEncoder;
 use crate::state::{
     CaptureEnd, CaptureTarget, ExternalCommand, RecordSessionConfig, RecordingController,
@@ -274,6 +274,10 @@ impl RecordingController for WinWgcRecordingSession {
 
     fn clock(&self) -> Arc<RecordingClock> {
         self.clock.clone()
+    }
+
+    fn audio_meter(&self) -> Option<&AudioMeter> {
+        self.mixer.as_ref().map(RealtimeAudioMixer::meter)
     }
 }
 

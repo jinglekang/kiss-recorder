@@ -42,7 +42,7 @@ mod fallback_dev {
     use crate::capture::mic::{ActiveMicCapture, start_mic_capture};
     use crate::media::clock::RecordingClock;
     use crate::media::encoder::{AudioPcmChunk, AudioSink, prepare_output_file};
-    use crate::media::mixer::RealtimeAudioMixer;
+    use crate::media::mixer::{AudioMeter, RealtimeAudioMixer};
     use crate::state::{ExternalCommand, RecordSessionConfig, RecordingController};
     use crossbeam_channel::Sender;
     use std::path::PathBuf;
@@ -143,6 +143,10 @@ mod fallback_dev {
 
         fn clock(&self) -> Arc<RecordingClock> {
             self.clock.clone()
+        }
+
+        fn audio_meter(&self) -> Option<&AudioMeter> {
+            self.mixer.as_ref().map(RealtimeAudioMixer::meter)
         }
     }
 }

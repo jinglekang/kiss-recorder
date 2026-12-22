@@ -4,7 +4,7 @@ use crate::media::clock::RecordingClock;
 use crate::media::heartbeat::VideoHeartbeat;
 use crate::media::encoder::{EncoderInitParams, TARGET_AUDIO_CHANNELS, TARGET_AUDIO_SAMPLE_RATE};
 use crate::media::macos_avwriter::{MacAvAssetHardwareEncoder, cmtime_from_ns};
-use crate::media::mixer::{AudioInputProducer, RealtimeAudioMixer, create_audio_pipe};
+use crate::media::mixer::{AudioInputProducer, AudioMeter, RealtimeAudioMixer, create_audio_pipe};
 use crate::state::{
     CaptureEnd, CaptureTarget, ExternalCommand, RecordSessionConfig, RecordingController,
 };
@@ -270,6 +270,10 @@ impl RecordingController for MacSckRecordingSession {
 
     fn clock(&self) -> Arc<RecordingClock> {
         self.clock.clone()
+    }
+
+    fn audio_meter(&self) -> Option<&AudioMeter> {
+        self.mixer.as_ref().map(RealtimeAudioMixer::meter)
     }
 }
 

@@ -5,7 +5,7 @@ use crate::media::encoder::{
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Async, FixedAsync, PolynomialDegree, Resampler};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -198,10 +198,31 @@ fn next_chunk_start(next_pts_ns: u64, elapsed_ns: u64) -> u64 {
     }
 }
 
+/// 分别保留系统声和麦克风在两次界面刷新之间的峰值，不阻塞混音线程。
+#[derive(Default)]
+pub struct AudioMeter {
+    system: AtomicU32,
+    mic: AtomicU32,
+}
+
+impl AudioMeter {
+    fn observe(channel: &AtomicU32, samples: &[f32]) {
+        let peak = samples.iter().fold(0.0_f32, |max, s| max.max(s.abs()));
+        // 非负浮点数的位模式与数值同序，允许用原子最大值保留短促的声音。
+        channel.fetch_max(peak.min(1.).to_bits(), Ordering::Relaxed);
+    }
+
+    /// 按系统声、麦克风的顺序取走峰值，静音或未启动的通道为零。
+    pub fn take_peaks(&self) -> [f32; 2] {
+        [&self.system, &self.mic].map(|peak| f32::from_bits(peak.swap(0, Ordering::Relaxed)))
+    }
+}
+
 /// 双流（系统内录 + 麦克风）48kHz 实时混音后台调度器
 pub struct RealtimeAudioMixer {
     stop_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    meter: Arc<AudioMeter>,
 }
 
 impl RealtimeAudioMixer {
@@ -222,6 +243,8 @@ impl RealtimeAudioMixer {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = stop_flag.clone();
+        let meter = Arc::new(AudioMeter::default());
+        let worker_meter = meter.clone();
 
         let worker = thread::Builder::new()
             .name("kiss-audio-mixer".into())
@@ -261,12 +284,14 @@ impl RealtimeAudioMixer {
 
                     if let Some(ref mut s) = sys_channel {
                         s.pull_48k_stereo_chunk(&mut sys_buf);
+                        AudioMeter::observe(&worker_meter.system, &sys_buf);
                     } else {
                         sys_buf.fill(0.0);
                     }
 
                     if let Some(ref mut m) = mic_channel {
                         m.pull_48k_stereo_chunk(&mut mic_buf);
+                        AudioMeter::observe(&worker_meter.mic, &mic_buf);
                     } else {
                         mic_buf.fill(0.0);
                     }
@@ -289,7 +314,12 @@ impl RealtimeAudioMixer {
         Ok(Self {
             stop_flag,
             worker: Some(worker),
+            meter,
         })
+    }
+
+    pub fn meter(&self) -> &AudioMeter {
+        &self.meter
     }
 
     pub fn stop(&mut self) {
@@ -309,6 +339,18 @@ impl Drop for RealtimeAudioMixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_meter_holds_each_input_peak_until_read() {
+        let meter = AudioMeter::default();
+        AudioMeter::observe(&meter.system, &[0.1, -0.75]);
+        AudioMeter::observe(&meter.system, &[0.2, 0.1]);
+        AudioMeter::observe(&meter.mic, &[-0.25, 0.]);
+        assert_eq!(meter.take_peaks(), [0.75, 0.25]);
+        assert_eq!(meter.take_peaks(), [0., 0.]);
+        AudioMeter::observe(&meter.mic, &[1.5, -0.5]);
+        assert_eq!(meter.take_peaks(), [0., 1.]);
+    }
 
     #[test]
     fn delayed_mixer_catches_up_without_shifting_later_timestamps() {

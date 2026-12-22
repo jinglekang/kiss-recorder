@@ -347,7 +347,7 @@ impl AppCoordinator {
                     stop.stop_recording(None, cx);
                     false
                 });
-                cx.new(|_| hud::HudView::new(coord_hud))
+                cx.new(|cx| hud::HudView::new(coord_hud, cx))
             },
         );
 

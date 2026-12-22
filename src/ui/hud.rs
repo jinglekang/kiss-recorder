@@ -1,22 +1,110 @@
 use crate::state::RecorderPhase;
 use crate::ui::AppCoordinator;
-use gpui::{Context, MouseButton, Window, div, prelude::*, px, rgb, rgba};
+use gpui::{
+    Bounds, Context, MouseButton, Window, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
+};
+use std::time::Duration;
+
+const HISTORY: usize = 64;
+type Waveforms = [[f32; HISTORY]; 2];
+const SILENCE: Waveforms = [[0.; HISTORY]; 2];
+
+// 将 -60 到 0 dBFS 映射到半个胶囊的高度。
+fn push_peaks(waves: &mut Waveforms, peaks: [f32; 2]) {
+    for (wave, peak) in waves.iter_mut().zip(peaks) {
+        wave.rotate_left(1);
+        wave[HISTORY - 1] = (1. + peak.log10() / 3.).clamp(0., 1.);
+    }
+}
+
+fn waveforms([system, mic]: Waveforms) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let width = f32::from(bounds.size.width);
+            let count = ((width / 3.).round() as usize).clamp(1, HISTORY);
+            let step = width / count as f32;
+            let center = bounds.center().y;
+            let radius = f32::from(bounds.size.height) / 2.;
+            for i in 0..count {
+                // 两路共用时间轴，限制两端的柱高以贴合胶囊圆角。
+                let x = bounds.left() + px(i as f32 * step + 0.5);
+                let edge = i.min(count - 1 - i) as f32 * step + 0.5;
+                let dx = (radius - edge).max(0.);
+                let limit = (radius * radius - dx * dx).sqrt();
+                let index = HISTORY - count + i;
+                for (sample, up, color) in [
+                    (system[index], true, 0x60A5FA70),
+                    (mic[index], false, 0x34D39970),
+                ] {
+                    let height = px((sample * radius).min(limit));
+                    if height < px(0.5) {
+                        continue;
+                    }
+                    let y = if up { center - height } else { center };
+                    let bar = Bounds::new(point(x, y), size(px(step - 1.), height));
+                    window.paint_quad(fill(bar, rgba(color)));
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset(px(2.))
+}
 
 /// 右上角悬浮计时胶囊视图：
 /// - 底层窗口已注入防录屏穿透隐身（录出的画面绝无此图标）
-/// - 平时极简窄胶囊仅显示 `● 00:12`
+/// - 胶囊中线叠加半透明音量波形，系统声向上、麦克风向下
 /// - 鼠标指向（悬停）自动展开 `⏸ 暂停/继续` 与 `⏹ 停止` 按钮
 /// - 按住计时区可随意拖拽移动位置
 pub struct HudView {
     coord: AppCoordinator,
     is_hovered: bool,
+    waves: Waveforms,
 }
 
 impl HudView {
-    pub fn new(coord: AppCoordinator) -> Self {
+    pub fn new(coord: AppCoordinator, cx: &mut Context<Self>) -> Self {
+        let prefs = &coord.state.read(cx).prefs;
+        if prefs.record_system_audio || prefs.record_mic {
+            // 只刷新胶囊，保留主面板和托盘原有的刷新频率。
+            cx.spawn(async move |view, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(33))
+                        .await;
+                    if view.update(cx, Self::sample_audio).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         Self {
             coord,
             is_hovered: false,
+            waves: SILENCE,
+        }
+    }
+
+    fn sample_audio(&mut self, cx: &mut Context<Self>) {
+        let state = self.coord.state.read(cx);
+        let Some(meter) = state
+            .active_controller
+            .as_ref()
+            .and_then(|c| c.audio_meter())
+        else {
+            return;
+        };
+        let previous = self.waves;
+        let peaks = meter.take_peaks();
+        if state.phase == RecorderPhase::Recording {
+            push_peaks(&mut self.waves, peaks);
+        } else {
+            self.waves = SILENCE;
+        }
+        if self.waves != previous {
+            cx.notify();
         }
     }
 }
@@ -43,6 +131,7 @@ impl Render for HudView {
             .child(
                 div()
                     .id("hud-pill-container")
+                    .relative()
                     .flex()
                     .items_center()
                     .h(px(36.0))
@@ -53,6 +142,9 @@ impl Render for HudView {
                     .border_1()
                     .border_color(rgba(0xFFFFFF24))
                     .text_color(rgba(0xF9FAFBFF))
+                    .when(phase == RecorderPhase::Recording && self.waves != SILENCE, |pill| {
+                        pill.child(waveforms(self.waves))
+                    })
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                         if this.is_hovered != *hovered {
                             this.is_hovered = *hovered;
@@ -135,5 +227,24 @@ impl Render for HudView {
                         )
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waves_share_a_timeline_and_scroll_back_to_silence() {
+        let mut waves = SILENCE;
+        push_peaks(&mut waves, [1., 0.]);
+        push_peaks(&mut waves, [0., 0.01]);
+        assert_eq!(waves[0][HISTORY - 2..], [1., 0.]);
+        assert_eq!(waves[1][HISTORY - 2], 0.);
+        assert!((waves[1][HISTORY - 1] - 1. / 3.).abs() < 1e-5);
+        for _ in 0..HISTORY {
+            push_peaks(&mut waves, [0., 0.]);
+        }
+        assert_eq!(waves, SILENCE);
     }
 }

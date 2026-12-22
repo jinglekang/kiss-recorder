@@ -1,5 +1,6 @@
 use crate::config::{CaptureScope, UserPreferences, align_even_dimension};
 use crate::media::clock::RecordingClock;
+use crate::media::mixer::AudioMeter;
 use gpui::AnyWindowHandle;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
@@ -124,6 +125,9 @@ pub trait RecordingController: Send {
     fn resume(&mut self) -> anyhow::Result<()>;
     fn stop(self: Box<Self>) -> anyhow::Result<PathBuf>;
     fn clock(&self) -> Arc<RecordingClock>;
+    fn audio_meter(&self) -> Option<&AudioMeter> {
+        None
+    }
 }
 
 #[derive(Clone, Debug)]
