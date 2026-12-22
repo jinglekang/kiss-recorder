@@ -37,8 +37,8 @@ struct GpuVideoScaler {
     video_context: ID3D11VideoContext,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
-    nv12_canvas: ID3D11Texture2D,
-    output_view: ID3D11VideoProcessorOutputView,
+    device: ID3D11Device,
+    nv12_desc: D3D11_TEXTURE2D_DESC,
     canvas_w: u32,
     canvas_h: u32,
     last_in_size: (u32, u32),
@@ -77,10 +77,25 @@ impl GpuVideoScaler {
             MiscFlags: 0,
         };
 
+        Ok(Self {
+            video_device,
+            video_context,
+            enumerator,
+            processor,
+            device: d3d_device.clone(),
+            nv12_desc,
+            canvas_w,
+            canvas_h,
+            last_in_size: (canvas_w, canvas_h),
+        })
+    }
+
+    // SinkWriter 会异步持有纹理。每帧直接渲染到独立表面，避免覆盖尚未编码的画面。
+    fn output_surface(&self) -> anyhow::Result<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)> {
         let mut nv12_tex: Option<ID3D11Texture2D> = None;
         unsafe {
-            d3d_device
-                .CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex))
+            self.device
+                .CreateTexture2D(&self.nv12_desc, None, Some(&mut nv12_tex))
                 .context("创建 NV12 GPU 编码画布失败")?;
         }
         let nv12_canvas = nv12_tex.ok_or_else(|| anyhow!("NV12 画布为空"))?;
@@ -91,40 +106,16 @@ impl GpuVideoScaler {
         };
         let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
         unsafe {
-            video_device
+            self.video_device
                 .CreateVideoProcessorOutputView(
                     &nv12_canvas,
-                    &enumerator,
+                    &self.enumerator,
                     &out_view_desc,
                     Some(&mut out_view),
                 )
                 .context("创建 VideoProcessorOutputView 失败")?;
-
-            // 设置等比居中缩放时的黑边背景色
-            let black = D3D11_VIDEO_COLOR {
-                Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_COLOR_0 {
-                    RGBA: D3D11_VIDEO_COLOR_RGBA {
-                        R: 0.0,
-                        G: 0.0,
-                        B: 0.0,
-                        A: 1.0,
-                    },
-                },
-            };
-            video_context.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
         }
-
-        Ok(Self {
-            video_device,
-            video_context,
-            enumerator,
-            processor,
-            nv12_canvas,
-            output_view: out_view.ok_or_else(|| anyhow!("OutputView 为空"))?,
-            canvas_w,
-            canvas_h,
-            last_in_size: (canvas_w, canvas_h),
-        })
+        Ok((nv12_canvas, out_view.context("OutputView 为空")?))
     }
 
     fn create_processor(
@@ -215,6 +206,7 @@ impl GpuVideoScaler {
             bottom: (fit.y + fit.height) as i32,
         };
 
+        let (canvas, output_view) = self.output_surface()?;
         let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
             ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -232,6 +224,22 @@ impl GpuVideoScaler {
                 )
                 .context("创建 VideoProcessorInputView 失败")?;
 
+            // 设置等比居中缩放时的黑边背景色
+            let black = D3D11_VIDEO_COLOR {
+                Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_COLOR_0 {
+                    RGBA: D3D11_VIDEO_COLOR_RGBA {
+                        R: 0.0,
+                        G: 0.0,
+                        B: 0.0,
+                        A: 1.0,
+                    },
+                },
+            };
+            self.video_context.VideoProcessorSetOutputBackgroundColor(
+                &self.processor,
+                false,
+                &black,
+            );
             self.video_context.VideoProcessorSetStreamSourceRect(
                 &self.processor,
                 0,
@@ -250,18 +258,15 @@ impl GpuVideoScaler {
                 pInputSurface: std::mem::ManuallyDrop::new(in_view),
                 ..Default::default()
             }];
-            let result = self.video_context.VideoProcessorBlt(
-                &self.processor,
-                &self.output_view,
-                0,
-                &streams,
-            );
+            let result =
+                self.video_context
+                    .VideoProcessorBlt(&self.processor, &output_view, 0, &streams);
             // 手动释放 ManuallyDrop 中的 COM 引用，避免显存句柄泄漏
             let _ = std::mem::ManuallyDrop::take(&mut streams[0].pInputSurface);
             result.context("GPU VideoProcessorBlt 转换失败")?;
         }
 
-        Ok(self.nv12_canvas.clone())
+        Ok(canvas)
     }
 }
 
@@ -312,6 +317,9 @@ impl WinMfHardwareEncoder {
         let fps = params.fps.max(1);
 
         unsafe {
+            let threading: windows::Win32::Graphics::Direct3D11::ID3D11Multithread =
+                d3d_device.cast()?;
+            let _ = threading.SetMultithreadProtected(true);
             MFStartup(MF_VERSION, MFSTARTUP_FULL)
                 .context("初始化 Windows Media Foundation 失败")?;
             let mf = MediaFoundation;
