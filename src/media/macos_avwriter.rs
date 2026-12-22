@@ -70,7 +70,7 @@ struct WriterState {
     canvas_h: u32,
     finalized: bool,
     last_video_pts_ns: Option<u64>,
-    retain_frame: bool,
+    window_clock: Option<Arc<RecordingClock>>,
     last_frame: Option<CFRetained<CVPixelBuffer>>,
     write_error: Option<String>,
 }
@@ -98,7 +98,7 @@ impl WriterState {
             return Err(self.writer_error("视频帧写入失败"));
         }
         self.last_video_pts_ns = Some(pts_ns);
-        if self.retain_frame {
+        if self.window_clock.is_some() {
             self.last_frame = Some(unsafe { CFRetained::retain(NonNull::from(buffer)) });
         }
         Ok(())
@@ -289,7 +289,7 @@ impl MacAvAssetHardwareEncoder {
                     canvas_h,
                     finalized: false,
                     last_video_pts_ns: None,
-                    retain_frame: false,
+                    window_clock: None,
                     last_frame: None,
                     write_error: None,
                 }),
@@ -358,7 +358,7 @@ impl MacAvAssetHardwareEncoder {
         self: &Arc<Self>,
         clock: Arc<RecordingClock>,
     ) -> anyhow::Result<VideoHeartbeat> {
-        self.inner.lock().retain_frame = true;
+        self.inner.lock().window_clock = Some(clock.clone());
         let encoder = self.clone();
         VideoHeartbeat::start(clock, move |now| {
             let mut wait = crate::media::heartbeat::INTERVAL;
@@ -384,6 +384,12 @@ impl MacAvAssetHardwareEncoder {
             unsafe {
                 guard.vt_transfer.invalidate();
                 if guard.writer.status() == AVAssetWriterStatus::Writing {
+                    if let (Some(clock), Some(last)) = (&guard.window_clock, guard.last_video_pts_ns) {
+                        let end = clock.elapsed().as_nanos() as u64;
+                        if end > last {
+                            guard.writer.endSessionAtSourceTime(cmtime_from_ns(end));
+                        }
+                    }
                     guard.video_input.markAsFinished();
                     if let Some(ref a_in) = guard.audio_input {
                         a_in.markAsFinished();

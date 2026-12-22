@@ -282,7 +282,7 @@ struct SinkState {
     fps: u32,
     finalized: bool,
     last_video_pts_ns: Option<u64>,
-    retain_frame: bool,
+    window_clock: Option<Arc<RecordingClock>>,
     last_frame: Option<ID3D11Texture2D>,
     write_error: Option<String>,
 }
@@ -418,7 +418,7 @@ impl WinMfHardwareEncoder {
                     fps,
                     finalized: false,
                     last_video_pts_ns: None,
-                    retain_frame: false,
+                    window_clock: None,
                     last_frame: None,
                     write_error: None,
                 }),
@@ -451,7 +451,7 @@ impl WinMfHardwareEncoder {
         self: &Arc<Self>,
         clock: Arc<RecordingClock>,
     ) -> anyhow::Result<VideoHeartbeat> {
-        self.inner.lock().retain_frame = true;
+        self.inner.lock().window_clock = Some(clock.clone());
         let encoder = self.clone();
         VideoHeartbeat::start(clock, move |now| {
             let mut state = encoder.inner.lock();
@@ -459,12 +459,8 @@ impl WinMfHardwareEncoder {
             if !delay.is_zero() {
                 return Ok(delay);
             }
-            if !state.finalized
-                && let Some(frame) = state.last_frame.clone()
-                && let Err(err) = state.write_nv12(&frame, now)
-            {
-                state.write_error.get_or_insert_with(|| format!("{err:#}"));
-                return Err(err);
+            if !state.finalized {
+                state.repeat_frame(now)?;
             }
             Ok(crate::media::heartbeat::INTERVAL)
         })
@@ -473,6 +469,16 @@ impl WinMfHardwareEncoder {
     pub fn finalize(&self) -> anyhow::Result<PathBuf> {
         let mut guard = self.inner.lock();
         if !guard.finalized {
+            if let (Some(clock), Some(last)) = (&guard.window_clock, guard.last_video_pts_ns) {
+                // SinkWriter ends the track at the last sample's PTS plus its duration.
+                // Cover the gap between the last heartbeat and stop, excluding pauses.
+                let end = clock.elapsed().as_nanos() as u64;
+                let duration = guard.frame_duration_hns as u64 * 100;
+                if let Some(pts) = final_frame_pts(last, end, duration) {
+                    // repeat_frame records any error. Always finish the container.
+                    let _ = guard.repeat_frame(pts);
+                }
+            }
             guard.finalized = true;
             if let Err(err) = unsafe { guard.sink_writer.Finalize() } {
                 guard
@@ -494,7 +500,22 @@ fn frame_slot(pts_ns: u64, fps: u32) -> u128 {
     (u128::from(pts_ns) * u128::from(fps) + 250_000_000) / 1_000_000_000
 }
 
+fn final_frame_pts(last: u64, end: u64, duration: u64) -> Option<u64> {
+    let pts = end.saturating_sub(duration);
+    (pts.saturating_sub(last) >= duration).then_some(pts)
+}
+
 impl SinkState {
+    fn repeat_frame(&mut self, pts_ns: u64) -> anyhow::Result<()> {
+        if let Some(frame) = self.last_frame.clone()
+            && let Err(err) = self.write_nv12(&frame, pts_ns)
+        {
+            self.write_error.get_or_insert_with(|| format!("{err:#}"));
+            return Err(err);
+        }
+        Ok(())
+    }
+
     fn write_video(
         &mut self,
         bgra_texture: &ID3D11Texture2D,
@@ -510,7 +531,7 @@ impl SinkState {
             .scaler
             .convert_to_nv12(bgra_texture, crop_box, self.fps)?;
         self.write_nv12(&nv12_tex, pts_ns)?;
-        if self.retain_frame {
+        if self.window_clock.is_some() {
             // Keep the independent NV12 output, never the WGC frame pool texture.
             self.last_frame = Some(nv12_tex);
         }
@@ -585,6 +606,13 @@ const fn pack_u32_pair(high: u32, low: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_frame_ends_at_stop_without_overlapping_a_recent_sample() {
+        assert_eq!(final_frame_pts(1000, 1300, 33), Some(1267));
+        assert_eq!(final_frame_pts(1000, 1050, 33), None);
+        assert_eq!(final_frame_pts(0, 8, 33), None);
+    }
 
     #[test]
     fn frame_slots_follow_the_selected_rate_without_rounding_drift() {
