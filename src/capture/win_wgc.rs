@@ -3,6 +3,7 @@ use crate::capture::win_wasapi::WinWasapiLoopback;
 use crate::config::{align_even_dimension, recommended_video_bitrate};
 use crate::media::clock::RecordingClock;
 use crate::media::encoder::EncoderInitParams;
+use crate::media::heartbeat::VideoHeartbeat;
 use crate::media::mixer::RealtimeAudioMixer;
 use crate::media::win_mf::WinMfHardwareEncoder;
 use crate::state::{CaptureTarget, ExternalCommand, RecordSessionConfig, RecordingController};
@@ -37,6 +38,7 @@ use windows_core::{HSTRING, Interface};
 pub struct WinWgcRecordingSession {
     clock: Arc<RecordingClock>,
     encoder: Arc<WinMfHardwareEncoder>,
+    heartbeat: Option<VideoHeartbeat>,
     frame_pool: Direct3D11CaptureFramePool,
     capture_session: GraphicsCaptureSession,
     _capture_item: GraphicsCaptureItem,
@@ -82,6 +84,11 @@ impl WinWgcRecordingSession {
         )?);
 
         let clock = Arc::new(RecordingClock::for_capture());
+        let heartbeat = if matches!(cfg.target, CaptureTarget::Window { .. }) {
+            Some(encoder.start_heartbeat(clock.clone())?)
+        } else {
+            None
+        };
 
         // 启动可选系统内录 + 麦克风 + 48kHz 实时混音器
         let mut wasapi_guard = None;
@@ -223,6 +230,7 @@ impl WinWgcRecordingSession {
         Ok(Self {
             clock,
             encoder,
+            heartbeat,
             frame_pool,
             capture_session,
             _capture_item: item,
@@ -247,6 +255,7 @@ impl RecordingController for WinWgcRecordingSession {
 
     fn stop(mut self: Box<Self>) -> anyhow::Result<PathBuf> {
         self.clock.stop();
+        self.heartbeat = None;
         let _ = self.capture_session.Close();
         let _ = self.frame_pool.Close();
         if let Some(mut wasapi) = self.wasapi.take() {

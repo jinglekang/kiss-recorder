@@ -1,6 +1,7 @@
 use crate::capture::mic::{ActiveMicCapture, start_mic_capture};
 use crate::config::recommended_video_bitrate;
 use crate::media::clock::RecordingClock;
+use crate::media::heartbeat::VideoHeartbeat;
 use crate::media::encoder::{EncoderInitParams, TARGET_AUDIO_CHANNELS, TARGET_AUDIO_SAMPLE_RATE};
 use crate::media::macos_avwriter::{MacAvAssetHardwareEncoder, cmtime_from_ns};
 use crate::media::mixer::{AudioInputProducer, RealtimeAudioMixer, create_audio_pipe};
@@ -41,6 +42,7 @@ struct CoreAudioBufferList2 {
 pub struct MacSckRecordingSession {
     clock: Arc<RecordingClock>,
     encoder: Arc<MacAvAssetHardwareEncoder>,
+    heartbeat: Option<VideoHeartbeat>,
     sc_stream: Retained<SCStream>,
     sc_output: Retained<SckSampleHandler>,
     _sc_delegate: Retained<SckStopDelegate>,
@@ -71,6 +73,11 @@ impl MacSckRecordingSession {
         })?);
 
         let clock = Arc::new(RecordingClock::for_capture());
+        let heartbeat = if matches!(cfg.target, CaptureTarget::Window { .. }) {
+            Some(encoder.start_heartbeat(clock.clone())?)
+        } else {
+            None
+        };
 
         let (sys_prod_opt, sys_cons_opt) = if cfg.record_system_audio {
             let (prod, cons) = create_audio_pipe(TARGET_AUDIO_SAMPLE_RATE);
@@ -207,6 +214,7 @@ impl MacSckRecordingSession {
         Ok(Self {
             clock,
             encoder,
+            heartbeat,
             sc_stream,
             sc_output: output,
             _sc_delegate: delegate,
@@ -231,6 +239,7 @@ impl RecordingController for MacSckRecordingSession {
 
     fn stop(mut self: Box<Self>) -> anyhow::Result<PathBuf> {
         self.clock.stop();
+        self.heartbeat = None;
         unsafe {
             let out_proto = ProtocolObject::from_ref(&*self.sc_output);
             let _ = self

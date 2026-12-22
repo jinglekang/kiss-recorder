@@ -1,4 +1,6 @@
 use crate::config::align_even_dimension;
+use crate::media::clock::RecordingClock;
+use crate::media::heartbeat::VideoHeartbeat;
 use crate::media::encoder::{
     AudioPcmChunk, AudioSink, EncoderInitParams, TARGET_AUDIO_BITRATE, TARGET_AUDIO_CHANNELS,
     TARGET_AUDIO_SAMPLE_RATE, prepare_output_file,
@@ -34,6 +36,7 @@ use objc2_video_toolbox::{
 use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::time::Duration;
 
 // CoreAudio AudioStreamBasicDescription (40 bytes, Apple ABI)
@@ -67,6 +70,8 @@ struct WriterState {
     canvas_h: u32,
     finalized: bool,
     last_video_pts_ns: Option<u64>,
+    retain_frame: bool,
+    last_frame: Option<CFRetained<CVPixelBuffer>>,
     write_error: Option<String>,
 }
 
@@ -83,6 +88,9 @@ impl WriterState {
     }
 
     fn append_video(&mut self, buffer: &CVPixelBuffer, pts_ns: u64) -> anyhow::Result<()> {
+        if self.last_video_pts_ns.is_some_and(|last| pts_ns <= last) {
+            return Ok(());
+        }
         let accepted = unsafe {
             self.pixel_adaptor.appendPixelBuffer_withPresentationTime(buffer, cmtime_from_ns(pts_ns))
         };
@@ -90,6 +98,9 @@ impl WriterState {
             return Err(self.writer_error("视频帧写入失败"));
         }
         self.last_video_pts_ns = Some(pts_ns);
+        if self.retain_frame {
+            self.last_frame = Some(unsafe { CFRetained::retain(NonNull::from(buffer)) });
+        }
         Ok(())
     }
 }
@@ -278,6 +289,8 @@ impl MacAvAssetHardwareEncoder {
                     canvas_h,
                     finalized: false,
                     last_video_pts_ns: None,
+                    retain_frame: false,
+                    last_frame: None,
                     write_error: None,
                 }),
                 output_path: params.output_path,
@@ -338,6 +351,29 @@ impl MacAvAssetHardwareEncoder {
             let status = guard.vt_transfer.transfer_image(image_buffer, &dst_pb);
             anyhow::ensure!(status == 0, "缩放视频帧失败: OSStatus {status}");
             guard.append_video(&dst_pb, pts_ns)
+        })
+    }
+
+    pub(crate) fn start_heartbeat(
+        self: &Arc<Self>,
+        clock: Arc<RecordingClock>,
+    ) -> anyhow::Result<VideoHeartbeat> {
+        self.inner.lock().retain_frame = true;
+        let encoder = self.clone();
+        VideoHeartbeat::start(clock, move |now| {
+            let mut wait = crate::media::heartbeat::INTERVAL;
+            encoder.write(|state| {
+                let delay = VideoHeartbeat::next_delay(state.last_video_pts_ns, now);
+                if !delay.is_zero() {
+                    wait = delay;
+                } else if let Some(frame) = state.last_frame.clone()
+                    && unsafe { state.video_input.isReadyForMoreMediaData() }
+                {
+                    state.append_video(&frame, now)?;
+                }
+                Ok(())
+            })?;
+            Ok(wait)
         })
     }
 

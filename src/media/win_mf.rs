@@ -1,4 +1,6 @@
 use crate::config::{align_even_dimension, compute_letterbox_rect};
+use crate::media::clock::RecordingClock;
+use crate::media::heartbeat::VideoHeartbeat;
 use crate::media::encoder::{
     AudioPcmChunk, AudioSink, EncoderInitParams, TARGET_AUDIO_BITRATE, TARGET_AUDIO_CHANNELS,
     TARGET_AUDIO_SAMPLE_RATE, prepare_output_file,
@@ -6,6 +8,7 @@ use crate::media::encoder::{
 use anyhow::{Context, anyhow};
 use parking_lot::Mutex;
 use std::path::PathBuf;
+use std::sync::Arc;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_CPU_ACCESS_FLAG,
@@ -279,6 +282,8 @@ struct SinkState {
     fps: u32,
     finalized: bool,
     last_video_pts_ns: Option<u64>,
+    retain_frame: bool,
+    last_frame: Option<ID3D11Texture2D>,
     write_error: Option<String>,
 }
 
@@ -413,6 +418,8 @@ impl WinMfHardwareEncoder {
                     fps,
                     finalized: false,
                     last_video_pts_ns: None,
+                    retain_frame: false,
+                    last_frame: None,
                     write_error: None,
                 }),
                 output_path: params.output_path,
@@ -438,6 +445,29 @@ impl WinMfHardwareEncoder {
             guard.write_error.get_or_insert_with(|| format!("{err:#}"));
         }
         result
+    }
+
+    pub(crate) fn start_heartbeat(
+        self: &Arc<Self>,
+        clock: Arc<RecordingClock>,
+    ) -> anyhow::Result<VideoHeartbeat> {
+        self.inner.lock().retain_frame = true;
+        let encoder = self.clone();
+        VideoHeartbeat::start(clock, move |now| {
+            let mut state = encoder.inner.lock();
+            let delay = VideoHeartbeat::next_delay(state.last_video_pts_ns, now);
+            if !delay.is_zero() {
+                return Ok(delay);
+            }
+            if !state.finalized
+                && let Some(frame) = state.last_frame.clone()
+                && let Err(err) = state.write_nv12(&frame, now)
+            {
+                state.write_error.get_or_insert_with(|| format!("{err:#}"));
+                return Err(err);
+            }
+            Ok(crate::media::heartbeat::INTERVAL)
+        })
     }
 
     pub fn finalize(&self) -> anyhow::Result<PathBuf> {
@@ -479,9 +509,17 @@ impl SinkState {
         let nv12_tex = self
             .scaler
             .convert_to_nv12(bgra_texture, crop_box, self.fps)?;
+        self.write_nv12(&nv12_tex, pts_ns)?;
+        if self.retain_frame {
+            // Keep the independent NV12 output, never the WGC frame pool texture.
+            self.last_frame = Some(nv12_tex);
+        }
+        Ok(())
+    }
 
+    fn write_nv12(&mut self, nv12_tex: &ID3D11Texture2D, pts_ns: u64) -> anyhow::Result<()> {
         unsafe {
-            let media_buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &nv12_tex, 0, false)
+            let media_buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, nv12_tex, 0, false)
                 .context("MFCreateDXGISurfaceBuffer 失败")?;
             // DXGI 缓冲区初始有效长度为 0，转换结果覆盖整张 NV12 纹理。
             media_buf.SetCurrentLength(media_buf.GetMaxLength()?)?;
