@@ -1,12 +1,73 @@
 use crate::config::CaptureScope;
 use crate::platform;
-use crate::ui::{
-    AppCoordinator, LAUNCHER_HEIGHT_COLLAPSED, LAUNCHER_HEIGHT_EXPANDED, LAUNCHER_WIDTH,
-};
+use crate::ui::AppCoordinator;
 use gpui::{
     Anchor, App, Context, MouseButton, SharedString, Window, anchored, deferred, div, point,
     prelude::*, px, rgb, rgba, size,
 };
+
+pub(super) const TITLE: &str = "极简录屏";
+pub(super) const BACKGROUND: u32 = 0x131519;
+const FOREGROUND: u32 = 0xF3F4F6;
+
+#[cfg(target_os = "windows")]
+pub(super) const TITLEBAR_HEIGHT: f32 = 32.0;
+
+#[cfg(target_os = "windows")]
+fn titlebar() -> impl IntoElement {
+    use gpui::WindowControlArea;
+
+    // Windows 原生标题栏会为禁用的最大化按钮留位。只绘制需要的两个按钮，
+    // 通过 GPUI 的系统命中区域保留原有拖动、最小化和关闭流程。
+    let button = |label: &'static str, icon: &'static str, area: WindowControlArea| {
+        let close = area == WindowControlArea::Close;
+        div()
+            .id(label)
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .window_control_area(area)
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(46.0))
+            .h_full()
+            .font_family("Segoe MDL2 Assets")
+            .text_size(px(10.0))
+            .hover(move |s| s.bg(rgb(if close { 0xC42B1C } else { 0x282C35 })))
+            .active(move |s| s.bg(rgb(if close { 0xA52215 } else { 0x323844 })))
+            .child(icon)
+    };
+
+    div()
+        .flex_none()
+        .flex()
+        .w_full()
+        .h(px(TITLEBAR_HEIGHT))
+        .child(
+            div()
+                .window_control_area(WindowControlArea::Drag)
+                .flex_1()
+                .flex()
+                .items_center()
+                .pl_4()
+                .gap_2()
+                .text_xs()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(14.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgb(0xE1E6F0))
+                        .child(div().size(px(6.0)).rounded_full().bg(rgb(0xEF4444))),
+                )
+                .child(TITLE),
+        )
+        .child(button("最小化", "\u{e921}", WindowControlArea::Min))
+        .child(button("关闭", "\u{e8bb}", WindowControlArea::Close))
+}
 
 /// 当前展开的下拉菜单标识
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,49 +267,101 @@ impl LauncherView {
                     }),
             )
     }
-}
 
-impl Render for LauncherView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        use crate::state::RecorderPhase;
-        let phase = self.coord.state.read(cx).phase;
-        if matches!(phase, RecorderPhase::Recording | RecorderPhase::Paused) {
-            let pause = self.coord.clone();
-            let stop = self.coord.clone();
-            return div()
-                .size_full()
+    fn recording_controls(&self, paused: bool, cx: &App) -> gpui::Div {
+        let pause = self.coord.clone();
+        let stop = self.coord.clone();
+        let (label, icon): (&str, &[u8]) = if paused {
+            ("继续录制", include_bytes!("../../assets/icons/play.svg"))
+        } else {
+            ("暂停录制", include_bytes!("../../assets/icons/pause.svg"))
+        };
+        let stop_icon = include_bytes!("../../assets/icons/stop.svg");
+        let button = |id: &'static str, label: &'static str, icon: &[u8]| {
+            div()
+                .id(id)
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .flex_1()
                 .flex()
-                .flex_col()
                 .items_center()
                 .justify_center()
-                .gap_3()
-                .bg(rgb(0x131519))
-                .text_color(rgb(0xF3F4F6))
-                .child(self.coord.state.read(cx).format_elapsed_mm_ss())
+                .gap_1p5()
+                .h(px(46.))
+                .rounded_xl()
+                .border_1()
+                .cursor_pointer()
+                .text_sm()
+                .text_color(rgb(0xFFFFFF))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
                 .child(
-                    div()
-                        .id("pause")
-                        .cursor_pointer()
-                        .on_click(move |_, _, cx| pause.toggle_pause_resume(cx))
-                        .child(if phase == RecorderPhase::Paused {
-                            "继续录制"
-                        } else {
-                            "暂停录制"
-                        }),
+                    gpui::svg()
+                        .data(icon)
+                        .size(px(16.))
+                        .text_color(rgb(0xFFFFFF)),
                 )
-                .child(
-                    div()
-                        .id("stop")
-                        .cursor_pointer()
-                        .px_4()
-                        .py_2()
-                        .rounded_lg()
-                        .bg(rgb(0xDC2626))
-                        .on_click(move |_, _, cx| stop.stop_recording(None, cx))
-                        .child("停止录制并保存"),
-                )
-                .into_any_element();
-        }
+                .child(label)
+        };
+
+        let dot_color = if paused { 0xF59E0B } else { 0xEF4444 };
+        let status = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .text_color(rgb(0xC1C7D0))
+            .child(div().size(px(8.)).rounded_full().bg(rgb(dot_color)))
+            .child(if paused { "已暂停" } else { "录制中" });
+        let timer = div()
+            .text_size(px(40.))
+            .line_height(px(48.))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .font_features(gpui::FontFeatures(vec![("tnum".into(), 1)].into()))
+            .child(self.coord.state.read(cx).format_elapsed_mm_ss());
+
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_center()
+            .w_full()
+            .p_4()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .child(status)
+                    .child(timer),
+            )
+            .child(
+                div()
+                    .flex()
+                    .w_full()
+                    .gap_3()
+                    .child(
+                        button("pause", label, icon)
+                            .bg(rgb(0x222730))
+                            .border_color(rgb(0x323844))
+                            .hover(|s| s.bg(rgb(0x303642)))
+                            .active(|s| s.bg(rgb(0x1B1E24)))
+                            .on_click(move |_, _, cx| pause.toggle_pause_resume(cx)),
+                    )
+                    .child(
+                        button("stop", "停止并保存", stop_icon)
+                            .bg(rgb(0xDC2626))
+                            .border_color(rgba(0xFFFFFF0F))
+                            .hover(|s| s.bg(rgb(0xEF4444)))
+                            .active(|s| s.bg(rgb(0xB91C1C)))
+                            .on_click(move |_, _, cx| stop.stop_recording(None, cx)),
+                    ),
+            )
+    }
+
+    fn setup_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
         let (
             scope,
             rec_sys_audio,
@@ -456,19 +569,14 @@ impl Render for LauncherView {
             None
         };
 
-        let has_banner = error_msg.is_some() || status_msg.is_some();
         div()
-            .id("launcher-content")
             .relative()
+            .flex_none()
             .flex()
             .flex_col()
-            .size_full()
-            .overflow_y_scroll()
-            .bg(rgb(0x131519))
-            .text_color(rgb(0xF3F4F6))
-            .px_4()
-            .when(has_banner, |el| el.py_2().gap_1())
-            .when(!has_banner, |el| el.pt_4().pb_3().gap_3())
+            .w_full()
+            .p_4()
+            .gap_3()
             // 当任一下拉框打开时，挂载全窗口透明遮罩拦截外部点击以自动收起菜单
             .when(has_open_dropdown, |root| {
                 root.child(
@@ -529,7 +637,7 @@ impl Render for LauncherView {
                     .flex_none()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_3()
                     .child(
                         div()
                             .flex()
@@ -573,7 +681,7 @@ impl Render for LauncherView {
                     )
                     // 多显示器场景下提供屏幕下拉框（单屏自动隐藏）
                     .when_some(display_dropdown, |el, dd| {
-                        el.child(div().pt_1().text_xs().child(dd))
+                        el.child(div().text_xs().child(dd))
                     }),
             )
             // 3. 系统声音 & 麦克风并列极简开关
@@ -582,7 +690,7 @@ impl Render for LauncherView {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_3()
                     .w_full()
                     .child(toggle_pill(
                         "toggle-sys-audio",
@@ -656,12 +764,11 @@ impl Render for LauncherView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .pt_1()
                     .cursor_pointer()
                     .text_xs()
                     .text_color(rgb(0x9CA3AF))
                     .hover(|s| s.text_color(rgb(0xE5E7EB)))
-                    .on_click(cx.listener(|this, _, window, cx| {
+                    .on_click(cx.listener(|this, _, _, cx| {
                         this.open_dropdown = None;
                         let now_open = this.coord.state.update(cx, |st, cx| {
                             st.advanced_open = !st.advanced_open;
@@ -670,9 +777,6 @@ impl Render for LauncherView {
                         });
                         if now_open {
                             this.coord.refresh_devices(cx);
-                            window.resize(size(px(LAUNCHER_WIDTH), px(LAUNCHER_HEIGHT_EXPANDED)));
-                        } else {
-                            window.resize(size(px(LAUNCHER_WIDTH), px(LAUNCHER_HEIGHT_COLLAPSED)));
                         }
                     }))
                     .child(if advanced_open {
@@ -687,8 +791,8 @@ impl Render for LauncherView {
                         .flex_none()
                         .flex()
                         .flex_col()
-                        .gap_2()
-                        .p_2p5()
+                        .gap_3()
+                        .p_3()
                         .rounded_lg()
                         .bg(rgb(0x1A1D23))
                         .border_1()
@@ -818,7 +922,57 @@ impl Render for LauncherView {
                         ),
                 )
             })
-            .into_any_element()
+    }
+}
+
+impl Render for LauncherView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::state::RecorderPhase;
+        let frame = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(BACKGROUND))
+            .text_color(rgb(FOREGROUND));
+        #[cfg(target_os = "windows")]
+        let frame = frame.child(titlebar());
+
+        let phase = self.coord.state.read(cx).phase;
+        let content = if matches!(phase, RecorderPhase::Recording | RecorderPhase::Paused) {
+            self.recording_controls(phase == RecorderPhase::Paused, cx)
+        } else {
+            self.setup_controls(cx)
+        };
+
+        // 内容下沿已包含自绘标题栏及内边距，长提示只滚动正文。
+        let panel = div()
+            .on_children_prepainted(|children, window, cx| {
+                let Some(content) = children.first() else {
+                    return;
+                };
+                let viewport = window.viewport_size();
+                let mut height = content.bottom();
+                if height > viewport.height
+                    && let Some(display) = window.display(cx)
+                {
+                    let available = display.visible_bounds().bottom() - window.bounds().top();
+                    height = height.min(available.max(viewport.height));
+                }
+                let height = window.pixel_snap(height);
+                if height != window.pixel_snap(viewport.height) {
+                    window.defer(cx, move |window, _| {
+                        window.resize(size(viewport.width, height));
+                    });
+                }
+            })
+            .id("launcher-content")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .child(content);
+        frame.child(panel)
     }
 }
 

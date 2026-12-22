@@ -47,12 +47,15 @@ impl AppCoordinator {
             return;
         }
 
+        // 初始高度仅用于打开窗口时居中，布局后由 LauncherView 按内容调整。
         let is_expanded = self.state.read(cx).advanced_open;
         let h = if is_expanded {
             LAUNCHER_HEIGHT_EXPANDED
         } else {
             LAUNCHER_HEIGHT_COLLAPSED
         };
+        #[cfg(target_os = "windows")]
+        let h = h + launcher::TITLEBAR_HEIGHT;
         let bounds = Bounds::centered(None, size(px(LAUNCHER_WIDTH), px(h)), cx);
         let coord = self.clone();
         let state_for_win = self.state.clone();
@@ -61,14 +64,16 @@ impl AppCoordinator {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("极简录屏".into()),
-                    appears_transparent: true,
+                    title: Some(launcher::TITLE.into()),
+                    appears_transparent: cfg!(target_os = "windows"),
                     ..Default::default()
                 }),
                 is_resizable: false,
                 ..Default::default()
             },
             move |window, cx| {
+                #[cfg(target_os = "macos")]
+                platform::macos::configure_launcher_titlebar(window, launcher::BACKGROUND);
                 let handle = window.window_handle();
                 state_for_win.update(cx, |st, _| {
                     st.launcher_window = Some(handle);

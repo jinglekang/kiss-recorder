@@ -28,6 +28,24 @@ fn extract_ns_window(window: &Window) -> Option<Retained<NSWindow>> {
     }
 }
 
+pub(crate) fn configure_launcher_titlebar(window: &Window, background: u32) {
+    use objc2_app_kit::{NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua};
+
+    let Some(ns_window) = extract_ns_window(window) else {
+        return;
+    };
+    let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua });
+    ns_window.setAppearance(dark.as_deref());
+    let color = gpui::rgb(background);
+    ns_window.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        color.r.into(),
+        color.g.into(),
+        color.b.into(),
+        1.0,
+    )));
+    ns_window.setTitlebarAppearsTransparent(true);
+}
+
 /// 将右上角悬浮胶囊设为：
 /// - `NSWindowSharingType::None` + 返回 `windowNumber`（`CGWindowID`）供 `ScreenCaptureKit` 从采集流彻底剔除
 /// - `NSStatusWindowLevel` 全局置顶 + `setHasShadow(false)` 消除透明弹窗默认轮廓阴影
