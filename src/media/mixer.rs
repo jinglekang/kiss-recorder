@@ -7,7 +7,10 @@ use rubato::{Async, FixedAsync, PolynomialDegree, Resampler};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+const PIPE_MS: u64 = 400;
+const CHUNK_NS: u64 = MIXER_CHUNK_FRAMES as u64 * 1_000_000_000 / TARGET_AUDIO_SAMPLE_RATE as u64;
 
 /// 无锁音频环形缓冲区生产者（供系统内录回调或 `cpal` 麦克风实时线程无阻塞写入）
 pub struct AudioInputProducer {
@@ -89,7 +92,10 @@ impl MixerSourceChannel {
 
     /// 清空暂停临界区残留数据
     fn drain(&mut self) {
-        let available = self.consumer.slots();
+        if let Some(rs) = &mut self.resampler {
+            rs.engine.reset();
+        }
+        let available = self.consumer.slots() & !1;
         if available > 0
             && let Ok(chunk) = self.consumer.read_chunk(available)
         {
@@ -171,7 +177,7 @@ pub fn soft_limit_sample(x: f32) -> f32 {
 
 /// 创建一对无锁音频输入队列（容量约 400ms，兼顾抗抖动与低内存）
 pub fn create_audio_pipe(sample_rate: u32) -> (AudioInputProducer, rtrb::Consumer<f32>) {
-    let capacity_frames = (sample_rate.max(16_000) as usize * 40) / 100; // 400ms
+    let capacity_frames = (sample_rate.max(16_000) as u64 * PIPE_MS / 1_000) as usize;
     let (producer, consumer) = rtrb::RingBuffer::new(capacity_frames * 2);
     (
         AudioInputProducer {
@@ -180,6 +186,16 @@ pub fn create_audio_pipe(sample_rate: u32) -> (AudioInputProducer, rtrb::Consume
         },
         consumer,
     )
+}
+
+// Wait for one complete chunk, then emit every buffered chunk that is due.
+// If an entire pipe has been lost to a stall, restart at the live edge.
+fn next_chunk_start(next_pts_ns: u64, elapsed_ns: u64) -> u64 {
+    if elapsed_ns.saturating_sub(next_pts_ns) > PIPE_MS * 1_000_000 {
+        elapsed_ns / CHUNK_NS * CHUNK_NS
+    } else {
+        next_pts_ns
+    }
 }
 
 /// 双流（系统内录 + 麦克风）48kHz 实时混音后台调度器
@@ -210,48 +226,38 @@ impl RealtimeAudioMixer {
         let worker = thread::Builder::new()
             .name("kiss-audio-mixer".into())
             .spawn(move || {
-                let tick = Duration::from_millis(10); // 480 frames @ 48kHz
-                let mut next_deadline = Instant::now() + tick;
+                let tick = Duration::from_nanos(CHUNK_NS);
                 let mut sys_buf = vec![0.0f32; MIXER_CHUNK_FRAMES * 2];
                 let mut mic_buf = vec![0.0f32; MIXER_CHUNK_FRAMES * 2];
-                let mut emitted_total_frames: u64 = 0;
-                let mut was_paused = false;
+                let mut next_pts_ns = 0;
+                let mut running = false;
 
                 while !stop_clone.load(Ordering::Acquire) && !clock.is_stopped() {
-                    let now = Instant::now();
-                    if now < next_deadline {
-                        thread::sleep(next_deadline - now);
-                    }
-                    next_deadline += tick;
-                    // 若系统调度偶发延迟超过 50ms，重锚节拍防止突发追赶
-                    let after_sleep = Instant::now();
-                    if after_sleep.saturating_duration_since(next_deadline)
-                        > Duration::from_millis(50)
-                    {
-                        next_deadline = after_sleep + tick;
-                    }
+                    let Some(elapsed_ns) = clock.current_pts_ns() else {
+                        if running {
+                            for channel in [&mut sys_channel, &mut mic_channel].into_iter().flatten() {
+                                channel.drain();
+                            }
+                            running = false;
+                        }
+                        thread::sleep(tick);
+                        continue;
+                    };
+                    running = true;
 
-                    if !clock.is_running() {
-                        was_paused = true;
-                        if let Some(ref mut s) = sys_channel {
-                            s.drain();
+                    let pts_ns = next_chunk_start(next_pts_ns, elapsed_ns);
+                    if pts_ns != next_pts_ns {
+                        for channel in [&mut sys_channel, &mut mic_channel].into_iter().flatten() {
+                            channel.drain();
                         }
-                        if let Some(ref mut m) = mic_channel {
-                            m.drain();
-                        }
+                        next_pts_ns = pts_ns;
+                    }
+                    let deadline = pts_ns + CHUNK_NS;
+                    if elapsed_ns < deadline {
+                        thread::sleep(Duration::from_nanos(deadline - elapsed_ns));
                         continue;
                     }
-
-                    if was_paused {
-                        was_paused = false;
-                        // 暂停刚恢复时对齐已录时长，确保长时暂停恢复后音视频时间戳严丝合缝
-                        let target_frames = (clock.elapsed().as_nanos() as u64
-                            * TARGET_AUDIO_SAMPLE_RATE as u64)
-                            / 1_000_000_000;
-                        if target_frames > emitted_total_frames {
-                            emitted_total_frames = target_frames;
-                        }
-                    }
+                    next_pts_ns = deadline;
 
                     if let Some(ref mut s) = sys_channel {
                         s.pull_48k_stereo_chunk(&mut sys_buf);
@@ -269,10 +275,6 @@ impl RealtimeAudioMixer {
                     for i in 0..(MIXER_CHUNK_FRAMES * 2) {
                         mixed.push(soft_limit_sample(sys_buf[i] + mic_buf[i]));
                     }
-
-                    let pts_ns =
-                        (emitted_total_frames * 1_000_000_000) / TARGET_AUDIO_SAMPLE_RATE as u64;
-                    emitted_total_frames += MIXER_CHUNK_FRAMES as u64;
 
                     if let Err(err) = sink.write_audio_chunk(AudioPcmChunk {
                         interleaved_stereo: mixed,
@@ -307,6 +309,22 @@ impl Drop for RealtimeAudioMixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_mixer_catches_up_without_shifting_later_timestamps() {
+        let elapsed = 200_000_000;
+        let mut next = 60_000_000;
+        let mut emitted = 0;
+        while next + CHUNK_NS <= elapsed {
+            let pts = next_chunk_start(next, elapsed);
+            assert_eq!(pts, next);
+            next = pts + CHUNK_NS;
+            emitted += 1;
+        }
+        assert_eq!(emitted, 14);
+        assert_eq!(next, elapsed);
+        assert_eq!(next_chunk_start(next, 3_600_003_000_000), 3_600_000_000_000);
+    }
 
     #[test]
     fn test_soft_limiter_bounds() {
