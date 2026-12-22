@@ -51,7 +51,7 @@ pub struct DesktopWindowInfo {
     pub id: u64,
     pub title: String,
     pub app_name: String,
-    /// 逻辑屏幕坐标（与 GPUI 全局屏幕坐标系一致）
+    /// 原生桌面坐标（Windows 物理像素，macOS 逻辑点）
     pub x: i32,
     pub y: i32,
     pub width: u32,

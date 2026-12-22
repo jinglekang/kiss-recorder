@@ -126,21 +126,26 @@ impl MacSckRecordingSession {
             stream_cfg.setMinimumFrameInterval(cmtime_from_ns(1_000_000_000 / cfg.fps.max(1) as u64));
 
             if let CaptureTarget::Region {
+                display_id,
                 x,
                 y,
                 width,
                 height,
-                ..
             } = cfg.target
             {
+                // sourceRect uses display-local points. The output canvas stays in pixels.
+                let (_, _, scale) = crate::platform::macos::query_display_physical_metrics(
+                    display_id as u32, 1, 1,
+                );
+                let scale = f64::from(scale);
                 stream_cfg.setSourceRect(CGRect {
                     origin: CGPoint {
-                        x: x as f64,
-                        y: y as f64,
+                        x: x as f64 / scale,
+                        y: y as f64 / scale,
                     },
                     size: CGSize {
-                        width: width as f64,
-                        height: height as f64,
+                        width: width as f64 / scale,
+                        height: height as f64 / scale,
                     },
                 });
             }

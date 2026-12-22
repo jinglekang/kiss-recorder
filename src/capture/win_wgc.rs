@@ -1,6 +1,6 @@
 use crate::capture::mic::{ActiveMicCapture, start_mic_capture};
 use crate::capture::win_wasapi::WinWasapiLoopback;
-use crate::config::recommended_video_bitrate;
+use crate::config::{align_even_dimension, recommended_video_bitrate};
 use crate::media::clock::RecordingClock;
 use crate::media::encoder::EncoderInitParams;
 use crate::media::mixer::RealtimeAudioMixer;
@@ -56,7 +56,16 @@ impl WinWgcRecordingSession {
         let (d3d_device, d3d_context, winrt_device) = create_d3d11_devices()?;
         let (item, crop_box) = create_capture_item_and_crop(&cfg.target)?;
 
-        let (canvas_w, canvas_h) = cfg.target.aligned_canvas_size();
+        let initial_item_size = item.Size()?;
+        let (canvas_w, canvas_h) = if matches!(cfg.target, CaptureTarget::Window { .. }) {
+            // WGC excludes invisible resize borders included in GetWindowRect.
+            (
+                align_even_dimension(initial_item_size.Width.max(0) as u32, 64),
+                align_even_dimension(initial_item_size.Height.max(0) as u32, 64),
+            )
+        } else {
+            cfg.target.aligned_canvas_size()
+        };
         let enable_audio = cfg.record_system_audio || cfg.record_mic;
 
         let encoder = Arc::new(WinMfHardwareEncoder::new(
@@ -128,7 +137,6 @@ impl WinWgcRecordingSession {
             Ok(())
         }))?;
 
-        let initial_item_size = item.Size()?;
         let tracked_pool_size = Arc::new(Mutex::new(initial_item_size));
 
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(

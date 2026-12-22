@@ -2,9 +2,42 @@ use crate::config::align_even_dimension;
 use crate::state::{CaptureTarget, DesktopWindowInfo, RecorderPhase};
 use crate::ui::AppCoordinator;
 use gpui::{
-    Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, Window, div, point, prelude::*, px, rgba,
+    Bounds, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Window, div, point, prelude::*, px, rgba, size,
 };
+
+fn local_window_bounds(
+    target: &DesktopWindowInfo,
+    origin: Point<Pixels>,
+    units_per_point: f32,
+) -> Bounds<Pixels> {
+    Bounds {
+        origin: point(
+            px(target.x as f32 / units_per_point) - origin.x,
+            px(target.y as f32 / units_per_point) - origin.y,
+        ),
+        size: size(
+            px(target.width as f32 / units_per_point),
+            px(target.height as f32 / units_per_point),
+        ),
+    }
+}
+
+fn picker_bounds(target: &DesktopWindowInfo, window: &Window) -> Bounds<Pixels> {
+    let units = if cfg!(target_os = "windows") {
+        window.scale_factor()
+    } else {
+        1.0
+    };
+    local_window_bounds(target, window.bounds().origin, units)
+}
+
+fn physical_size(bounds: Bounds<Pixels>, scale: f32) -> (u32, u32) {
+    (
+        align_even_dimension((f32::from(bounds.size.width) * scale).round() as u32, 64),
+        align_even_dimension((f32::from(bounds.size.height) * scale).round() as u32, 64),
+    )
+}
 
 /// 全屏透明选窗 / 自选矩形遮罩层：
 /// - 窗口模式：鼠标悬停实时高亮桌面目标窗口并显示标题尺寸，单击立即锁定窗口句柄开始动态跟随录制
@@ -45,6 +78,27 @@ impl PickerOverlayView {
         Some((x, y, w, h))
     }
 
+    fn window_at(
+        &self,
+        position: Point<Pixels>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<DesktopWindowInfo> {
+        self.coord
+            .state
+            .read(cx)
+            .candidate_windows
+            .iter()
+            .find(|target| {
+                let bounds = picker_bounds(target, window);
+                position.x >= bounds.left()
+                    && position.x < bounds.right()
+                    && position.y >= bounds.top()
+                    && position.y < bounds.bottom()
+            })
+            .cloned()
+    }
+
     fn handle_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -61,22 +115,7 @@ impl PickerOverlayView {
         }
 
         if phase == RecorderPhase::PickingWindow {
-            let win_origin = window.bounds().origin;
-            let global_x = (f32::from(win_origin.x) + f32::from(event.position.x)).round() as i32;
-            let global_y = (f32::from(win_origin.y) + f32::from(event.position.y)).round() as i32;
-
-            let hit = {
-                let st = self.coord.state.read(cx);
-                st.candidate_windows
-                    .iter()
-                    .find(|w| {
-                        global_x >= w.x
-                            && global_x <= w.x + w.width as i32
-                            && global_y >= w.y
-                            && global_y <= w.y + w.height as i32
-                    })
-                    .cloned()
-            };
+            let hit = self.window_at(event.position, window, cx);
 
             if self.hovered_window != hit {
                 self.hovered_window = hit;
@@ -88,7 +127,7 @@ impl PickerOverlayView {
     fn handle_left_down(
         &mut self,
         event: &MouseDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let phase = self.coord.state.read(cx).phase;
@@ -97,18 +136,10 @@ impl PickerOverlayView {
             self.drag_current = Some(event.position);
             cx.notify();
         } else if phase == RecorderPhase::PickingWindow
-            && let Some(target_win) = self.hovered_window.clone()
+            && let Some(target_win) = self.window_at(event.position, window, cx)
         {
-            let scale = self
-                .coord
-                .state
-                .read(cx)
-                .current_display()
-                .map(|d| d.scale_factor)
-                .unwrap_or(1.0);
-            let phys_w = align_even_dimension((target_win.width as f32 * scale).round() as u32, 64);
-            let phys_h =
-                align_even_dimension((target_win.height as f32 * scale).round() as u32, 64);
+            let (phys_w, phys_h) =
+                physical_size(picker_bounds(&target_win, window), window.scale_factor());
 
             self.coord.begin_recording(
                 CaptureTarget::Window {
@@ -173,13 +204,9 @@ impl Render for PickerOverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (phase, scale) = {
             let st = self.coord.state.read(cx);
-            let sc = st
-                .current_display()
-                .map(|d| d.scale_factor)
-                .unwrap_or(1.0);
+            let sc = st.current_display().map(|d| d.scale_factor).unwrap_or(1.0);
             (st.phase, sc)
         };
-        let win_origin = window.bounds().origin;
 
         let hint_text = if phase == RecorderPhase::PickingWindow {
             "移动鼠标高亮目标窗口，左键单击即锁定跟随录制（Esc 或右键取消）"
@@ -189,14 +216,14 @@ impl Render for PickerOverlayView {
 
         let highlight_box = if phase == RecorderPhase::PickingWindow {
             self.hovered_window.as_ref().map(|w| {
-                let rel_x = w.x as f32 - f32::from(win_origin.x);
-                let rel_y = w.y as f32 - f32::from(win_origin.y);
+                let bounds = picker_bounds(w, window);
+                let (width, height) = physical_size(bounds, window.scale_factor());
                 (
-                    rel_x,
-                    rel_y,
-                    w.width as f32,
-                    w.height as f32,
-                    format!("{} ({}×{})", w.title, w.width, w.height),
+                    f32::from(bounds.left()),
+                    f32::from(bounds.top()),
+                    f32::from(bounds.size.width),
+                    f32::from(bounds.size.height),
+                    format!("{} ({width}×{height})", w.title),
                 )
             })
         } else {
@@ -230,28 +257,22 @@ impl Render for PickerOverlayView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_left_up))
             // 顶部居中操作提示胶囊
             .child(
-                div()
-                    .flex()
-                    .justify_center()
-                    .w_full()
-                    .pt_8()
-                    .child(
-                        div()
-                            .px_4()
-                            .py_2()
-                            .rounded_full()
-                            .bg(rgba(0x14171CEB))
-                            .border_1()
-                            .border_color(rgba(0xFFFFFF29))
-                            .text_xs()
-                            .text_color(rgba(0xF3F4F6FF))
-                            .shadow_lg()
-                            .child(hint_text),
-                    ),
+                div().flex().justify_center().w_full().pt_8().child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .rounded_full()
+                        .bg(rgba(0x14171CEB))
+                        .border_1()
+                        .border_color(rgba(0xFFFFFF29))
+                        .text_xs()
+                        .text_color(rgba(0xF3F4F6FF))
+                        .shadow_lg()
+                        .child(hint_text),
+                ),
             )
             // 实时高亮框（目标窗口轮廓或用户正在拖拽的自选矩形）
             .when_some(highlight_box, |root, (bx, by, bw, bh, badge)| {
-                let _ = point(px(bx), px(by));
                 root.child(
                     div()
                         .absolute()
@@ -275,5 +296,37 @@ impl Render for PickerOverlayView {
                         ),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target() -> DesktopWindowInfo {
+        DesktopWindowInfo {
+            id: 1,
+            title: String::new(),
+            app_name: String::new(),
+            x: -1800,
+            y: -120,
+            width: 960,
+            height: 540,
+        }
+    }
+
+    #[test]
+    fn scaled_windows_monitor_uses_one_transform_for_highlight_and_canvas() {
+        let bounds = local_window_bounds(&target(), point(px(-1280.), px(-160.)), 1.5);
+        assert_eq!(bounds.origin, point(px(80.), px(80.)));
+        assert_eq!(bounds.size, size(px(640.), px(360.)));
+        assert_eq!(physical_size(bounds, 1.5), (960, 540));
+    }
+
+    #[test]
+    fn retina_window_coordinates_are_already_in_points() {
+        let bounds = local_window_bounds(&target(), point(px(-1920.), px(-240.)), 1.);
+        assert_eq!(bounds.origin, point(px(120.), px(120.)));
+        assert_eq!(physical_size(bounds, 2.), (1920, 1080));
     }
 }
