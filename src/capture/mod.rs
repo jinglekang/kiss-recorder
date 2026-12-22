@@ -144,9 +144,5 @@ mod fallback_dev {
         fn clock(&self) -> Arc<RecordingClock> {
             self.clock.clone()
         }
-
-        fn take_target_closed_event(&mut self) -> bool {
-            false
-        }
     }
 }

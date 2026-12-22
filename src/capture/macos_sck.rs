@@ -5,7 +5,9 @@ use crate::media::heartbeat::VideoHeartbeat;
 use crate::media::encoder::{EncoderInitParams, TARGET_AUDIO_CHANNELS, TARGET_AUDIO_SAMPLE_RATE};
 use crate::media::macos_avwriter::{MacAvAssetHardwareEncoder, cmtime_from_ns};
 use crate::media::mixer::{AudioInputProducer, RealtimeAudioMixer, create_audio_pipe};
-use crate::state::{CaptureTarget, ExternalCommand, RecordSessionConfig, RecordingController};
+use crate::state::{
+    CaptureEnd, CaptureTarget, ExternalCommand, RecordSessionConfig, RecordingController,
+};
 use anyhow::{Context, anyhow};
 use block2::RcBlock;
 use crossbeam_channel::Sender;
@@ -18,12 +20,11 @@ use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 use objc2_foundation::{NSArray, NSError, NSObjectProtocol};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate,
-    SCStreamOutput, SCStreamOutputType, SCWindow,
+    SCStreamErrorCode, SCStreamErrorDomain, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 use parking_lot::Mutex;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 #[repr(C)]
@@ -49,7 +50,6 @@ pub struct MacSckRecordingSession {
     mixer: Option<RealtimeAudioMixer>,
     _mic: Option<ActiveMicCapture>,
     has_system_audio: bool,
-    target_closed: Arc<AtomicBool>,
 }
 
 // SAFETY: `SCStream` 内部通过 GCD 串行队列线程安全管理回调，外部仅在受控生命周期内启动与停止。
@@ -120,8 +120,11 @@ impl MacSckRecordingSession {
         let content = query_shareable_content_blocking()?;
         let filter = build_sc_filter(&content, &cfg.target, cfg.excluded_hud_window_id)?;
 
-        let target_closed = Arc::new(AtomicBool::new(false));
-        let delegate = SckStopDelegate::new(target_closed.clone(), notify_tx);
+        let delegate = SckStopDelegate::new(StopDelegateIvars {
+            clock: Arc::downgrade(&clock),
+            is_window: matches!(cfg.target, CaptureTarget::Window { .. }),
+            notify_tx,
+        });
         let output = SckSampleHandler::new(clock.clone(), encoder.clone(), sys_prod_opt);
 
         let sc_stream = unsafe {
@@ -221,7 +224,6 @@ impl MacSckRecordingSession {
             mixer,
             _mic: mic_guard,
             has_system_audio: cfg.record_system_audio,
-            target_closed,
         })
     }
 }
@@ -268,10 +270,6 @@ impl RecordingController for MacSckRecordingSession {
 
     fn clock(&self) -> Arc<RecordingClock> {
         self.clock.clone()
-    }
-
-    fn take_target_closed_event(&mut self) -> bool {
-        self.target_closed.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -492,7 +490,8 @@ fn push_sck_audio_sample_buffer(
 }
 
 struct StopDelegateIvars {
-    target_closed: Arc<AtomicBool>,
+    clock: Weak<RecordingClock>,
+    is_window: bool,
     notify_tx: Sender<ExternalCommand>,
 }
 
@@ -505,22 +504,27 @@ define_class!(
 
     unsafe impl SCStreamDelegate for SckStopDelegate {
         #[unsafe(method(stream:didStopWithError:))]
-        fn stream_did_stop_with_error(&self, _stream: &SCStream, _error: &NSError) {
+        fn stream_did_stop_with_error(&self, _stream: &SCStream, error: &NSError) {
             let ivars = self.ivars();
-            ivars.target_closed.store(true, Ordering::Release);
-            let _ = ivars
-                .notify_tx
-                .try_send(ExternalCommand::TargetWindowClosed);
+            let reason = if ivars.is_window
+                && &*error.domain() == unsafe { SCStreamErrorDomain }
+                && SCStreamErrorCode(error.code()) == SCStreamErrorCode::NoCaptureSource
+            {
+                CaptureEnd::WindowClosed
+            } else {
+                CaptureEnd::Failed(format!("{} ({})", error.localizedDescription(), error.code()))
+            };
+            let _ = ivars.notify_tx.try_send(ExternalCommand::CaptureEnded {
+                clock: ivars.clock.clone(),
+                reason,
+            });
         }
     }
 );
 
 impl SckStopDelegate {
-    fn new(target_closed: Arc<AtomicBool>, notify_tx: Sender<ExternalCommand>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(StopDelegateIvars {
-            target_closed,
-            notify_tx,
-        });
+    fn new(ivars: StopDelegateIvars) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(ivars);
         unsafe { msg_send![super(this), init] }
     }
 }

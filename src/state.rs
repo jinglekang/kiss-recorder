@@ -2,7 +2,7 @@ use crate::config::{CaptureScope, UserPreferences, align_even_dimension};
 use crate::media::clock::RecordingClock;
 use gpui::AnyWindowHandle;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 /// 应用生命周期状态机
@@ -124,8 +124,12 @@ pub trait RecordingController: Send {
     fn resume(&mut self) -> anyhow::Result<()>;
     fn stop(self: Box<Self>) -> anyhow::Result<PathBuf>;
     fn clock(&self) -> Arc<RecordingClock>;
-    /// 检查底层会话是否因目标窗口被用户关闭而被动结束
-    fn take_target_closed_event(&mut self) -> bool;
+}
+
+#[derive(Clone, Debug)]
+pub enum CaptureEnd {
+    WindowClosed,
+    Failed(String),
 }
 
 /// 外部事件通道消息（来自系统托盘菜单或后台监控线程）
@@ -136,7 +140,10 @@ pub enum ExternalCommand {
     StopRecording,
     ShowLauncher,
     OpenOutputFolder,
-    TargetWindowClosed,
+    CaptureEnded {
+        clock: Weak<RecordingClock>,
+        reason: CaptureEnd,
+    },
     QuitApp,
 }
 

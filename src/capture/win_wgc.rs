@@ -6,13 +6,14 @@ use crate::media::encoder::EncoderInitParams;
 use crate::media::heartbeat::VideoHeartbeat;
 use crate::media::mixer::RealtimeAudioMixer;
 use crate::media::win_mf::WinMfHardwareEncoder;
-use crate::state::{CaptureTarget, ExternalCommand, RecordSessionConfig, RecordingController};
+use crate::state::{
+    CaptureEnd, CaptureTarget, ExternalCommand, RecordSessionConfig, RecordingController,
+};
 use anyhow::{Context, anyhow};
 use crossbeam_channel::Sender;
 use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
@@ -45,7 +46,6 @@ pub struct WinWgcRecordingSession {
     mixer: Option<RealtimeAudioMixer>,
     wasapi: Option<WinWasapiLoopback>,
     _mic: Option<ActiveMicCapture>,
-    target_closed: Arc<AtomicBool>,
 }
 
 unsafe impl Send for WinWgcRecordingSession {}
@@ -135,12 +135,17 @@ impl WinWgcRecordingSession {
         };
 
         // 监听目标窗口被用户关闭事件，自动安全封包不丢稿
-        let target_closed = Arc::new(AtomicBool::new(false));
-        let closed_flag = target_closed.clone();
-        let closed_tx = notify_tx.clone();
+        let session_clock = Arc::downgrade(&clock);
+        let is_window = matches!(cfg.target, CaptureTarget::Window { .. });
         item.Closed(&TypedEventHandler::new(move |_, _| {
-            closed_flag.store(true, Ordering::Release);
-            let _ = closed_tx.try_send(ExternalCommand::TargetWindowClosed);
+            let _ = notify_tx.try_send(ExternalCommand::CaptureEnded {
+                clock: session_clock.clone(),
+                reason: if is_window {
+                    CaptureEnd::WindowClosed
+                } else {
+                    CaptureEnd::Failed("所选显示器已断开".into())
+                },
+            });
             Ok(())
         }))?;
 
@@ -237,7 +242,6 @@ impl WinWgcRecordingSession {
             mixer,
             wasapi: wasapi_guard,
             _mic: mic_guard,
-            target_closed,
         })
     }
 }
@@ -270,10 +274,6 @@ impl RecordingController for WinWgcRecordingSession {
 
     fn clock(&self) -> Arc<RecordingClock> {
         self.clock.clone()
-    }
-
-    fn take_target_closed_event(&mut self) -> bool {
-        self.target_closed.swap(false, Ordering::AcqRel)
     }
 }
 

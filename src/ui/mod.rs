@@ -5,7 +5,9 @@ pub mod picker;
 use crate::capture::{mic, start_recording_session};
 use crate::config::{CaptureScope, generate_output_filepath};
 use crate::platform;
-use crate::state::{AppState, CaptureTarget, ExternalCommand, RecordSessionConfig, RecorderPhase};
+use crate::state::{
+    AppState, CaptureEnd, CaptureTarget, ExternalCommand, RecordSessionConfig, RecorderPhase,
+};
 use crate::tray::SystemTrayManager;
 use crossbeam_channel::Sender;
 use gpui::{
@@ -337,7 +339,7 @@ impl AppCoordinator {
                 });
                 let stop = coord_hud.clone();
                 window.on_window_should_close(cx, move |_, cx| {
-                    stop.stop_recording(false, cx);
+                    stop.stop_recording(None, cx);
                     false
                 });
                 cx.new(|_| hud::HudView::new(coord_hud))
@@ -456,7 +458,7 @@ impl AppCoordinator {
         }
     }
 
-    pub fn stop_recording(&self, auto_closed_by_target: bool, cx: &mut App) {
+    pub fn stop_recording(&self, reason: Option<CaptureEnd>, cx: &mut App) {
         let controller_opt = self.state.update(cx, |st, cx| {
             if !matches!(st.phase, RecorderPhase::Recording | RecorderPhase::Paused) {
                 return None;
@@ -483,7 +485,7 @@ impl AppCoordinator {
                         .and_then(|n| n.to_str())
                         .unwrap_or("录像.mp4")
                         .to_string();
-                    st.status_message = Some(if auto_closed_by_target {
+                    st.status_message = Some(if matches!(reason, Some(CaptureEnd::WindowClosed)) {
                         format!("目标窗口已关闭，已自动保存 {filename}")
                     } else {
                         format!("已保存 {filename}")
@@ -493,6 +495,13 @@ impl AppCoordinator {
                 Err(err) => {
                     st.error_message = Some(format!("保存 MP4 失败: {err:#}"));
                 }
+            }
+            if let Some(CaptureEnd::Failed(error)) = reason {
+                let mut message = format!("采集中断: {error}");
+                if let Some(save_error) = st.error_message.take() {
+                    message.push_str(&format!("\n{save_error}"));
+                }
+                st.error_message = Some(message);
             }
             cx.notify();
         });
@@ -527,7 +536,7 @@ impl AppCoordinator {
                 match phase {
                     RecorderPhase::Idle => self.trigger_record_flow(cx),
                     RecorderPhase::Recording | RecorderPhase::Paused => {
-                        self.stop_recording(false, cx)
+                        self.stop_recording(None, cx)
                     }
                     RecorderPhase::PickingWindow | RecorderPhase::PickingRegion => {
                         self.cancel_picking(cx)
@@ -536,8 +545,19 @@ impl AppCoordinator {
                 }
             }
             ExternalCommand::PauseOrResumeToggle => self.toggle_pause_resume(cx),
-            ExternalCommand::StopRecording => self.stop_recording(false, cx),
-            ExternalCommand::TargetWindowClosed => self.stop_recording(true, cx),
+            ExternalCommand::StopRecording => self.stop_recording(None, cx),
+            ExternalCommand::CaptureEnded { clock, reason } => {
+                // A queued callback from a previous recording must not stop its successor.
+                if self
+                    .state
+                    .read(cx)
+                    .active_clock
+                    .as_ref()
+                    .is_some_and(|active| clock.ptr_eq(&std::sync::Arc::downgrade(active)))
+                {
+                    self.stop_recording(Some(reason), cx);
+                }
+            }
             ExternalCommand::ShowLauncher => {
                 if self.state.read(cx).phase == RecorderPhase::Idle {
                     self.open_launcher(cx);
@@ -555,7 +575,7 @@ impl AppCoordinator {
             ExternalCommand::QuitApp => {
                 let phase = self.state.read(cx).phase;
                 if matches!(phase, RecorderPhase::Recording | RecorderPhase::Paused) {
-                    self.stop_recording(false, cx);
+                    self.stop_recording(None, cx);
                 }
                 cx.quit();
             }

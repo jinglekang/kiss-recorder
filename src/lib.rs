@@ -83,19 +83,11 @@ pub fn run_app(cx: &mut App) {
                     coord_loop.handle_external_command(cmd, cx);
                 }
 
-                let auto_closed = coord_loop.state.update(cx, |st, cx| {
+                coord_loop.state.update(cx, |st, cx| {
                     if matches!(st.phase, RecorderPhase::Recording | RecorderPhase::Paused) {
                         cx.notify();
-                        if let Some(ref mut ctrl) = st.active_controller {
-                            return ctrl.take_target_closed_event();
-                        }
                     }
-                    false
                 });
-
-                if auto_closed {
-                    coord_loop.stop_recording(true, cx);
-                }
             });
         }
     })

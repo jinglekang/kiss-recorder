@@ -130,7 +130,7 @@ impl Render for HudView {
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .on_click(move |_, _, cx| {
-                                    coord_stop.stop_recording(false, cx);
+                                    coord_stop.stop_recording(None, cx);
                                 })
                                 .child("停止"),
                         )

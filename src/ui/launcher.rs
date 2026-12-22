@@ -244,7 +244,7 @@ impl Render for LauncherView {
                         .py_2()
                         .rounded_lg()
                         .bg(rgb(0xDC2626))
-                        .on_click(move |_, _, cx| stop.stop_recording(false, cx))
+                        .on_click(move |_, _, cx| stop.stop_recording(None, cx))
                         .child("停止录制并保存"),
                 )
                 .into_any_element();
