@@ -46,8 +46,8 @@ impl Render for HudView {
                     .flex()
                     .items_center()
                     .h(px(36.0))
-                    .px_3()
-                    .gap_2()
+                    .px_2()
+                    .gap_1()
                     .rounded_full()
                     .bg(rgba(0x14171CE6))
                     .border_1()
@@ -64,9 +64,10 @@ impl Render for HudView {
                     .child(
                         div()
                             .id("hud-drag-handle")
+                            .window_control_area(gpui::WindowControlArea::Drag)
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_1()
                             .cursor_move()
                             .on_mouse_down(MouseButton::Left, |_, window, _| {
                                 window.start_window_move();
@@ -112,7 +113,7 @@ impl Render for HudView {
                                 .on_click(move |_, _, cx| {
                                     coord_pause.toggle_pause_resume(cx);
                                 })
-                                .child(if is_paused { "▶ 继续" } else { "⏸ 暂停" }),
+                                .child(if is_paused { "继续" } else { "暂停" }),
                         )
                         .child(
                             div()
@@ -131,7 +132,7 @@ impl Render for HudView {
                                 .on_click(move |_, _, cx| {
                                     coord_stop.stop_recording(false, cx);
                                 })
-                                .child("⏹ 停止"),
+                                .child("停止"),
                         )
                     }),
             )

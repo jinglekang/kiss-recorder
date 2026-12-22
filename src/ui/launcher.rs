@@ -456,17 +456,19 @@ impl Render for LauncherView {
             None
         };
 
+        let has_banner = error_msg.is_some() || status_msg.is_some();
         div()
+            .id("launcher-content")
             .relative()
             .flex()
             .flex_col()
             .size_full()
+            .overflow_y_scroll()
             .bg(rgb(0x131519))
             .text_color(rgb(0xF3F4F6))
             .px_4()
-            .pt_4()
-            .pb_3()
-            .gap_3()
+            .when(has_banner, |el| el.py_2().gap_1())
+            .when(!has_banner, |el| el.pt_4().pb_3().gap_3())
             // 当任一下拉框打开时，挂载全窗口透明遮罩拦截外部点击以自动收起菜单
             .when(has_open_dropdown, |root| {
                 root.child(
@@ -497,6 +499,7 @@ impl Render for LauncherView {
             .child(
                 div()
                     .id("btn-start-record")
+                    .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -523,6 +526,7 @@ impl Render for LauncherView {
             // 2. 录制范围三段式选择器（全屏 / 窗口 / 自选矩形）
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -575,6 +579,7 @@ impl Render for LauncherView {
             // 3. 系统声音 & 麦克风并列极简开关
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap_2()
@@ -608,6 +613,7 @@ impl Render for LauncherView {
             .when_some(error_msg, |el, msg| {
                 el.child(
                     div()
+                        .flex_none()
                         .px_2()
                         .py_1()
                         .rounded_md()
@@ -621,6 +627,7 @@ impl Render for LauncherView {
                 el.child(
                     div()
                         .id("banner-last-saved")
+                        .flex_none()
                         .flex()
                         .items_center()
                         .justify_between()
@@ -637,14 +644,15 @@ impl Render for LauncherView {
                                 platform::reveal_in_file_manager(p);
                             }
                         })
-                        .child(msg)
-                        .child("查看 ↗"),
+                        .child(div().min_w_0().truncate().child(msg))
+                        .child(div().flex_none().child("查看 ↗")),
                 )
             })
             // 5. 折叠式“高级设置”（默认隐藏）
             .child(
                 div()
                     .id("btn-toggle-advanced")
+                    .flex_none()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -676,6 +684,7 @@ impl Render for LauncherView {
             .when(advanced_open, |el| {
                 el.child(
                     div()
+                        .flex_none()
                         .flex()
                         .flex_col()
                         .gap_2()
@@ -755,6 +764,7 @@ impl Render for LauncherView {
                                     div()
                                         .id("row-output-dir")
                                         .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .items_center()
                                         .justify_between()
@@ -776,6 +786,7 @@ impl Render for LauncherView {
                                         .child(
                                             div()
                                                 .flex_1()
+                                                .min_w_0()
                                                 .overflow_hidden()
                                                 .truncate()
                                                 .text_color(rgb(0xD1D5DB))
