@@ -1,6 +1,6 @@
 [package]
 name = "kiss-recorder"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "KISS cross-platform native screen recorder built with Pure Rust, GPUI 0.3, and zero-FFmpeg OS hardware encoders"
 license = "Apache-2.0"
