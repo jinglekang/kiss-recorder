@@ -1,4 +1,4 @@
-use crate::config::{compute_letterbox_rect, align_even_dimension};
+use crate::config::{align_even_dimension, compute_letterbox_rect};
 use crate::media::encoder::{
     AudioPcmChunk, AudioSink, EncoderInitParams, TARGET_AUDIO_BITRATE, TARGET_AUDIO_CHANNELS,
     TARGET_AUDIO_SAMPLE_RATE, prepare_output_file,
@@ -8,28 +8,26 @@ use parking_lot::Mutex;
 use std::path::PathBuf;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_CPU_ACCESS_FLAG, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_RGBA, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessorOutputView,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_CPU_ACCESS_FLAG,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_RGBA,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
+    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorOutputView,
 };
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
-};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
-    IMFAttributes, IMFDXGIDeviceManager, IMFSinkWriter, MFAudioFormat_AAC, MFAudioFormat_PCM,
-    MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Audio,
-    MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup, MFVideoFormat_H264,
-    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MF_LOW_LATENCY,
+    IMFAttributes, IMFDXGIDeviceManager, IMFSinkWriter, MF_LOW_LATENCY,
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_D3D_MANAGER, MF_VERSION,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO,
+    MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_D3D_MANAGER, MF_VERSION,
+    MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateDXGIDeviceManager,
+    MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_FULL, MFShutdown,
+    MFStartup, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
 };
 use windows_core::{BOOL, HSTRING, Interface};
 
@@ -57,9 +55,8 @@ impl GpuVideoScaler {
         let video_device: ID3D11VideoDevice = d3d_device
             .cast()
             .context("显卡驱动不支持 ID3D11VideoDevice 硬件视频加速")?;
-        let video_context: ID3D11VideoContext = d3d_context
-            .cast()
-            .context("无法获取 ID3D11VideoContext")?;
+        let video_context: ID3D11VideoContext =
+            d3d_context.cast().context("无法获取 ID3D11VideoContext")?;
 
         let (enumerator, processor) =
             Self::create_processor(&video_device, canvas_w, canvas_h, canvas_w, canvas_h, fps)?;
@@ -276,15 +273,28 @@ struct SinkState {
     frame_duration_hns: i64,
     fps: u32,
     finalized: bool,
+    has_video: bool,
+    write_error: Option<String>,
 }
 
 unsafe impl Send for SinkState {}
+
+struct MediaFoundation;
+
+impl Drop for MediaFoundation {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = MFShutdown();
+        }
+    }
+}
 
 /// Windows 原生 Media Foundation 硬件 H.264 + AAC MP4 编码器（零 FFmpeg 依赖）
 pub struct WinMfHardwareEncoder {
     inner: Mutex<SinkState>,
     output_path: PathBuf,
     _dxgi_manager: IMFDXGIDeviceManager,
+    _mf: MediaFoundation,
 }
 
 unsafe impl Send for WinMfHardwareEncoder {}
@@ -302,7 +312,9 @@ impl WinMfHardwareEncoder {
         let fps = params.fps.max(1);
 
         unsafe {
-            MFStartup(MF_VERSION, MFSTARTUP_FULL).context("初始化 Windows Media Foundation 失败")?;
+            MFStartup(MF_VERSION, MFSTARTUP_FULL)
+                .context("初始化 Windows Media Foundation 失败")?;
+            let mf = MediaFoundation;
 
             let mut reset_token = 0u32;
             let mut dxgi_mgr_opt: Option<IMFDXGIDeviceManager> = None;
@@ -322,8 +334,9 @@ impl WinMfHardwareEncoder {
             attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &dxgi_manager)?;
 
             let url = HSTRING::from(params.output_path.as_os_str());
-            let sink_writer = MFCreateSinkWriterFromURL(&url, None, &attrs)
-                .with_context(|| format!("创建 MP4 SinkWriter 失败: {}", params.output_path.display()))?;
+            let sink_writer = MFCreateSinkWriterFromURL(&url, None, &attrs).with_context(|| {
+                format!("创建 MP4 SinkWriter 失败: {}", params.output_path.display())
+            })?;
 
             // 1. 视频输出流：H.264 硬编
             let vid_out = MFCreateMediaType()?;
@@ -391,9 +404,12 @@ impl WinMfHardwareEncoder {
                     frame_duration_hns,
                     fps,
                     finalized: false,
+                    has_video: false,
+                    write_error: None,
                 }),
                 output_path: params.output_path,
                 _dxgi_manager: dxgi_manager,
+                _mf: mf,
             })
         }
     }
@@ -409,44 +425,64 @@ impl WinMfHardwareEncoder {
         if guard.finalized {
             return Ok(());
         }
-        let fps = guard.fps;
-        let nv12_tex = guard.scaler.convert_to_nv12(bgra_texture, crop_box, fps)?;
-
-        unsafe {
-            let media_buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &nv12_tex, 0, false)
-                .context("MFCreateDXGISurfaceBuffer 失败")?;
-            let sample = MFCreateSample()?;
-            sample.AddBuffer(&media_buf)?;
-            // Media Foundation 时间单位为 100 纳秒 (HNS)
-            sample.SetSampleTime((pts_ns / 100) as i64)?;
-            sample.SetSampleDuration(guard.frame_duration_hns)?;
-            guard
-                .sink_writer
-                .WriteSample(guard.video_stream_index, &sample)
-                .context("写入硬件编码视频帧失败")?;
+        let result = guard.write_video(bgra_texture, crop_box, pts_ns);
+        if let Err(err) = &result {
+            guard.write_error.get_or_insert_with(|| format!("{err:#}"));
         }
-        Ok(())
+        result
     }
 
     pub fn finalize(&self) -> anyhow::Result<PathBuf> {
         let mut guard = self.inner.lock();
         if !guard.finalized {
             guard.finalized = true;
-            unsafe {
+            if let Err(err) = unsafe { guard.sink_writer.Finalize() } {
                 guard
-                    .sink_writer
-                    .Finalize()
-                    .context("封包写入 MP4 索引头失败")?;
-                let _ = MFShutdown();
+                    .write_error
+                    .get_or_insert_with(|| format!("封包写入 MP4 索引失败: {err}"));
             }
         }
+        if let Some(err) = &guard.write_error {
+            anyhow::bail!("{err}");
+        }
+        anyhow::ensure!(guard.has_video, "没有成功写入任何视频帧");
         Ok(self.output_path.clone())
+    }
+}
+
+impl SinkState {
+    fn write_video(
+        &mut self,
+        bgra_texture: &ID3D11Texture2D,
+        crop_box: Option<RECT>,
+        pts_ns: u64,
+    ) -> anyhow::Result<()> {
+        let nv12_tex = self
+            .scaler
+            .convert_to_nv12(bgra_texture, crop_box, self.fps)?;
+
+        unsafe {
+            let media_buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &nv12_tex, 0, false)
+                .context("MFCreateDXGISurfaceBuffer 失败")?;
+            // DXGI 缓冲区初始有效长度为 0，转换结果覆盖整张 NV12 纹理。
+            media_buf.SetCurrentLength(media_buf.GetMaxLength()?)?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&media_buf)?;
+            // Media Foundation 时间单位为 100 纳秒 (HNS)
+            sample.SetSampleTime((pts_ns / 100) as i64)?;
+            sample.SetSampleDuration(self.frame_duration_hns)?;
+            self.sink_writer
+                .WriteSample(self.video_stream_index, &sample)
+                .context("写入硬件编码视频帧失败")?;
+            self.has_video = true;
+        }
+        Ok(())
     }
 }
 
 impl AudioSink for WinMfHardwareEncoder {
     fn write_audio_chunk(&self, chunk: AudioPcmChunk) -> anyhow::Result<()> {
-        let guard = self.inner.lock();
+        let mut guard = self.inner.lock();
         if guard.finalized {
             return Ok(());
         }
@@ -470,11 +506,15 @@ impl AudioSink for WinMfHardwareEncoder {
             let sample = MFCreateSample()?;
             sample.AddBuffer(&buf)?;
             sample.SetSampleTime((chunk.pts_ns / 100) as i64)?;
-            let duration_hns =
-                (chunk.frames as i64 * 10_000_000) / TARGET_AUDIO_SAMPLE_RATE as i64;
+            let duration_hns = (chunk.frames as i64 * 10_000_000) / TARGET_AUDIO_SAMPLE_RATE as i64;
             sample.SetSampleDuration(duration_hns)?;
 
-            guard.sink_writer.WriteSample(audio_idx, &sample)?;
+            if let Err(err) = guard.sink_writer.WriteSample(audio_idx, &sample) {
+                guard
+                    .write_error
+                    .get_or_insert_with(|| format!("音频写入失败: {err}"));
+                return Err(err.into());
+            }
         }
         Ok(())
     }
