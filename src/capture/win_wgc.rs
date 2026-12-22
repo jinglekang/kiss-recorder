@@ -81,7 +81,7 @@ impl WinWgcRecordingSession {
             },
         )?);
 
-        let clock = Arc::new(RecordingClock::new());
+        let clock = Arc::new(RecordingClock::for_capture());
 
         // 启动可选系统内录 + 麦克风 + 48kHz 实时混音器
         let mut wasapi_guard = None;

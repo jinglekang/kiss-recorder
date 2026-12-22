@@ -70,7 +70,7 @@ impl MacSckRecordingSession {
             enable_audio,
         })?);
 
-        let clock = Arc::new(RecordingClock::new());
+        let clock = Arc::new(RecordingClock::for_capture());
 
         let (sys_prod_opt, sys_cons_opt) = if cfg.record_system_audio {
             let (prod, cons) = create_audio_pipe(TARGET_AUDIO_SAMPLE_RATE);
