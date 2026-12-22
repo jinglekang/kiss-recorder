@@ -14,6 +14,7 @@ pub enum RecorderPhase {
     PickingWindow,
     /// 矩形拖拽遮罩激活中
     PickingRegion,
+    Starting,
     /// 正在录制中：主面板隐藏，右上角防录屏悬浮胶囊 + 托盘红点 + 任务栏录制徽标
     Recording,
     /// 录制已暂停

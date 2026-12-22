@@ -210,6 +210,45 @@ impl LauncherView {
 
 impl Render for LauncherView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::state::RecorderPhase;
+        let phase = self.coord.state.read(cx).phase;
+        if matches!(phase, RecorderPhase::Recording | RecorderPhase::Paused) {
+            let pause = self.coord.clone();
+            let stop = self.coord.clone();
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .bg(rgb(0x131519))
+                .text_color(rgb(0xF3F4F6))
+                .child(self.coord.state.read(cx).format_elapsed_mm_ss())
+                .child(
+                    div()
+                        .id("pause")
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| pause.toggle_pause_resume(cx))
+                        .child(if phase == RecorderPhase::Paused {
+                            "继续录制"
+                        } else {
+                            "暂停录制"
+                        }),
+                )
+                .child(
+                    div()
+                        .id("stop")
+                        .cursor_pointer()
+                        .px_4()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(rgb(0xDC2626))
+                        .on_click(move |_, _, cx| stop.stop_recording(false, cx))
+                        .child("停止录制并保存"),
+                )
+                .into_any_element();
+        }
         let (
             scope,
             rec_sys_audio,
@@ -752,6 +791,7 @@ impl Render for LauncherView {
                         ),
                 )
             })
+            .into_any_element()
     }
 }
 

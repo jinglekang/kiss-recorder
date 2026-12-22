@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Gdi::{
     ReleaseDC,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CLSCTX_INPROC_SERVER, CoCreateInstance,
 };
 use windows::Win32::UI::Shell::{
     ITaskbarList3, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_PAUSED, TaskbarList,
@@ -96,6 +96,16 @@ pub fn configure_picker_overlay_window(window: &Window) {
     }
 }
 
+pub fn set_launcher_excluded(window: &Window, excluded: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::WDA_NONE;
+    let affinity = if excluded { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+    if let Some(hwnd) = extract_hwnd(window)
+        && let Err(err) = unsafe { SetWindowDisplayAffinity(hwnd, affinity) }
+    {
+        log::warn!("Failed to change launcher capture affinity: {err}");
+    }
+}
+
 /// 在 Windows 任务栏图标右下角叠加醒目红色录制圆点（暂停时为琥珀黄，空闲时清除）
 pub fn update_taskbar_recording_indicator(
     launcher_window: Option<&Window>,
@@ -110,7 +120,7 @@ pub fn update_taskbar_recording_indicator(
     };
 
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // GPUI initializes OLE on the UI thread.
         let Ok(taskbar): windows_core::Result<ITaskbarList3> =
             CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)
         else {

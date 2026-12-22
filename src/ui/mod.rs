@@ -5,9 +5,7 @@ pub mod picker;
 use crate::capture::{mic, start_recording_session};
 use crate::config::{CaptureScope, generate_output_filepath};
 use crate::platform;
-use crate::state::{
-    AppState, CaptureTarget, ExternalCommand, RecordSessionConfig, RecorderPhase,
-};
+use crate::state::{AppState, CaptureTarget, ExternalCommand, RecordSessionConfig, RecorderPhase};
 use crate::tray::SystemTrayManager;
 use crossbeam_channel::Sender;
 use gpui::{
@@ -34,13 +32,16 @@ pub struct AppCoordinator {
 impl AppCoordinator {
     pub fn open_launcher(&self, cx: &mut App) {
         let existing = self.state.read(cx).launcher_window;
-        if let Some(handle) = existing
-            && handle
-                .update(cx, |_, window, _| {
+        if let Some(handle) = existing.filter(|h| cx.windows().contains(h)) {
+            cx.defer(move |cx| {
+                if let Err(err) = handle.update(cx, |_, window, _| {
+                    #[cfg(target_os = "windows")]
+                    platform::windows::set_launcher_excluded(window, false);
                     window.activate_window();
-                })
-                .is_ok()
-        {
+                }) {
+                    log::warn!("Failed to restore launcher: {err:#}");
+                }
+            });
             return;
         }
 
@@ -70,37 +71,54 @@ impl AppCoordinator {
                 state_for_win.update(cx, |st, _| {
                     st.launcher_window = Some(handle);
                 });
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let on_close = coord.clone();
+                    window.on_window_should_close(cx, move |_, cx| {
+                        on_close.handle_external_command(ExternalCommand::QuitApp, cx);
+                        true
+                    });
+                }
                 cx.new(|_| launcher::LauncherView::new(coord))
             },
         )
         .detach_and_log_err(cx);
     }
 
-    pub fn close_launcher(&self, cx: &mut App) {
-        let handle_opt = self.state.update(cx, |st, _| st.launcher_window.take());
-        if let Some(handle) = handle_opt {
-            let _ = handle.update(cx, |_, window, _| {
-                window.remove_window();
+    fn hide_launcher(&self, cx: &mut App) {
+        // Keep the taskbar button (and its recording badge) alive on Windows.
+        #[cfg(target_os = "windows")]
+        if let Some(handle) = self.state.read(cx).launcher_window {
+            cx.defer(move |cx| {
+                if let Err(err) = handle.update(cx, |_, window, _| {
+                    platform::windows::set_launcher_excluded(window, true);
+                    window.minimize_window();
+                }) {
+                    log::warn!("Failed to minimize launcher: {err:#}");
+                }
+            });
+        }
+        #[cfg(not(target_os = "windows"))]
+        Self::remove_window(self.state.update(cx, |st, _| st.launcher_window.take()), cx);
+    }
+
+    fn remove_window(handle: Option<gpui::AnyWindowHandle>, cx: &mut App) {
+        // The current window is borrowed until its event handler returns.
+        if let Some(handle) = handle {
+            cx.defer(move |cx| {
+                if let Err(err) = handle.update(cx, |_, window, _| window.remove_window()) {
+                    log::warn!("Failed to close recorder window: {err:#}");
+                }
             });
         }
     }
 
-    pub fn close_picker(&self, cx: &mut App) {
-        let handle_opt = self.state.update(cx, |st, _| st.picker_window.take());
-        if let Some(handle) = handle_opt {
-            let _ = handle.update(cx, |_, window, _| {
-                window.remove_window();
-            });
-        }
+    fn close_picker(&self, cx: &mut App) {
+        Self::remove_window(self.state.update(cx, |st, _| st.picker_window.take()), cx);
     }
 
-    pub fn close_hud(&self, cx: &mut App) {
-        let handle_opt = self.state.update(cx, |st, _| st.hud_window.take());
-        if let Some(handle) = handle_opt {
-            let _ = handle.update(cx, |_, window, _| {
-                window.remove_window();
-            });
-        }
+    fn close_hud(&self, cx: &mut App) {
+        Self::remove_window(self.state.update(cx, |st, _| st.hud_window.take()), cx);
     }
 
     /// 刷新系统音频与麦克风设备列表（展开高级设置时实时调用）
@@ -113,7 +131,8 @@ impl AppCoordinator {
             st.mic_devices = mic_devs;
             if !displays.is_empty() {
                 let selected = st.current_display().map(|d| d.id);
-                st.prefs.selected_display_index = displays.iter()
+                st.prefs.selected_display_index = displays
+                    .iter()
                     .position(|d| Some(d.id) == selected)
                     .unwrap_or(0);
                 st.displays = displays;
@@ -138,6 +157,7 @@ impl AppCoordinator {
             st.status_message = None;
         });
 
+        self.hide_launcher(cx);
         match scope {
             CaptureScope::FullScreen => {
                 let disp = disp_opt.unwrap_or(crate::state::DisplayInfo {
@@ -159,7 +179,6 @@ impl AppCoordinator {
             }
             CaptureScope::Window => {
                 let windows = platform::enumerate_desktop_windows();
-                self.close_launcher(cx);
                 self.state.update(cx, |st, cx| {
                     st.candidate_windows = windows;
                     st.phase = RecorderPhase::PickingWindow;
@@ -168,7 +187,6 @@ impl AppCoordinator {
                 self.open_picker_overlay(cx);
             }
             CaptureScope::Region => {
-                self.close_launcher(cx);
                 self.state.update(cx, |st, cx| {
                     st.phase = RecorderPhase::PickingRegion;
                     cx.notify();
@@ -179,6 +197,12 @@ impl AppCoordinator {
     }
 
     pub fn cancel_picking(&self, cx: &mut App) {
+        if !matches!(
+            self.state.read(cx).phase,
+            RecorderPhase::PickingWindow | RecorderPhase::PickingRegion
+        ) {
+            return;
+        }
         self.close_picker(cx);
         self.state.update(cx, |st, cx| {
             st.phase = RecorderPhase::Idle;
@@ -218,7 +242,21 @@ impl AppCoordinator {
                 ..Default::default()
             },
             move |window, cx| {
+                let st = state_for_win.read(cx);
+                if !matches!(
+                    st.phase,
+                    RecorderPhase::PickingWindow | RecorderPhase::PickingRegion
+                ) || st.picker_window.is_some()
+                {
+                    Self::remove_window(Some(window.window_handle()), cx);
+                    return cx.new(|cx| picker::PickerOverlayView::new(coord, window, cx));
+                }
                 platform::configure_picker_overlay_window(window);
+                let cancel = coord.clone();
+                window.on_window_should_close(cx, move |_, cx| {
+                    cancel.cancel_picking(cx);
+                    false
+                });
                 let handle = window.window_handle();
                 state_for_win.update(cx, |st, _| {
                     st.picker_window = Some(handle);
@@ -230,6 +268,12 @@ impl AppCoordinator {
         cx.spawn(async move |cx| {
             if let Err(err) = open_task.await {
                 cx.update(|cx| {
+                    if !matches!(
+                        coord_err.state.read(cx).phase,
+                        RecorderPhase::PickingWindow | RecorderPhase::PickingRegion
+                    ) {
+                        return;
+                    }
                     coord_err.state.update(cx, |st, cx| {
                         st.phase = RecorderPhase::Idle;
                         st.error_message = Some(format!("无法打开选区遮罩层: {err:#}"));
@@ -244,6 +288,8 @@ impl AppCoordinator {
 
     /// 正式启动底层采集 + 硬件编码会话：先等待右上角防录屏悬浮胶囊创建完毕拿到原生窗口 ID，再启动采集流彻底剔除它
     pub fn begin_recording(&self, target: CaptureTarget, cx: &mut App) {
+        self.state
+            .update(cx, |st, _| st.phase = RecorderPhase::Starting);
         self.close_picker(cx);
 
         let screen_opt = self.selected_screen(cx);
@@ -251,10 +297,7 @@ impl AppCoordinator {
         let hud_size = size(px(HUD_WINDOW_WIDTH), px(HUD_WINDOW_HEIGHT));
         let (display_id_opt, bounds) = if let Some(screen) = screen_opt {
             let sb = screen.bounds();
-            let origin = point(
-                sb.right() - hud_size.width - px(24.0),
-                sb.top() + px(36.0),
-            );
+            let origin = point(sb.right() - hud_size.width - px(24.0), sb.top() + px(36.0));
             (
                 Some(screen.id()),
                 Bounds {
@@ -292,13 +335,28 @@ impl AppCoordinator {
                 state_for_hud.update(cx, |st, _| {
                     st.hud_window = Some(handle);
                 });
+                let stop = coord_hud.clone();
+                window.on_window_should_close(cx, move |_, cx| {
+                    stop.stop_recording(false, cx);
+                    false
+                });
                 cx.new(|_| hud::HudView::new(coord_hud))
             },
         );
 
         let coord = self.clone();
         cx.spawn(async move |cx| {
-            let _ = hud_task.await;
+            if let Err(err) = hud_task.await {
+                cx.update(|cx| {
+                    coord.state.update(cx, |st, cx| {
+                        st.phase = RecorderPhase::Idle;
+                        st.error_message = Some(format!("无法打开录制控制条: {err:#}"));
+                        cx.notify();
+                    });
+                    coord.open_launcher(cx);
+                });
+                return;
+            }
             let excluded_hud_id = id_slot.get();
             cx.update(|cx| {
                 coord.start_session_after_hud_ready(target, excluded_hud_id, cx);
@@ -348,7 +406,6 @@ impl AppCoordinator {
             Ok(controller) => {
                 let clock = controller.clock();
                 self.sync_taskbar_and_tray(RecorderPhase::Recording, cx);
-                self.close_launcher(cx);
 
                 self.state.update(cx, |st, cx| {
                     st.phase = RecorderPhase::Recording;
@@ -453,8 +510,10 @@ impl AppCoordinator {
 
         let launcher_handle = self.state.read(cx).launcher_window;
         if let Some(handle) = launcher_handle {
-            let _ = handle.update(cx, |_, window, _| {
-                platform::update_taskbar_recording_indicator(Some(window), is_rec, is_paused);
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, _| {
+                    platform::update_taskbar_recording_indicator(Some(window), is_rec, is_paused);
+                });
             });
         } else {
             platform::update_taskbar_recording_indicator(None, is_rec, is_paused);
@@ -473,7 +532,7 @@ impl AppCoordinator {
                     RecorderPhase::PickingWindow | RecorderPhase::PickingRegion => {
                         self.cancel_picking(cx)
                     }
-                    RecorderPhase::Finalizing => {}
+                    RecorderPhase::Starting | RecorderPhase::Finalizing => {}
                 }
             }
             ExternalCommand::PauseOrResumeToggle => self.toggle_pause_resume(cx),

@@ -18,6 +18,8 @@ use std::time::Duration;
 actions!(kiss_recorder, [QuitApp, ToggleRecord, TogglePause]);
 
 pub fn run_app(cx: &mut App) {
+    // A transition can temporarily leave the app without a window.
+    cx.set_quit_mode(gpui::QuitMode::Explicit);
     let prefs = UserPreferences::load();
     let displays = platform::enumerate_displays(cx);
     let sys_audio_devices = mic::enumerate_system_output_devices();
