@@ -61,6 +61,13 @@ impl MacSckRecordingSession {
         notify_tx: Sender<ExternalCommand>,
     ) -> anyhow::Result<Self> {
         // 选区期间权限或目标窗口可能发生变化。先确认可采集，再创建输出文件。
+        if let Some(error) = crate::state::authorization::capture_permission_error(
+            cfg.record_mic,
+            crate::platform::macos::Permission::Screen.is_granted(),
+            !cfg.record_mic || crate::platform::macos::Permission::Microphone.is_granted(),
+        ) {
+            anyhow::bail!(error);
+        }
         let content = query_shareable_content_blocking()?;
         let filter = build_sc_filter(&content, &cfg.target, &cfg.excluded_window_ids)?;
         if cfg.record_mic && !crate::platform::macos::Permission::Microphone.is_granted() {

@@ -4,11 +4,7 @@ use objc2::runtime::Bool;
 use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
 use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Permission {
-    Screen,
-    Microphone,
-}
+pub(crate) use crate::state::authorization::Permission;
 
 impl Permission {
     // 查询不会触发系统弹窗，可用于恢复偏好和检查授权是否被撤销。
@@ -43,7 +39,7 @@ impl Permission {
                 unsafe {
                     AVCaptureDevice::requestAccessForMediaType_completionHandler(audio, &handler);
                 }
-                rx.recv().await.unwrap_or(false)
+                receive_permission_result(rx).await
             }
         }
     }
@@ -79,5 +75,68 @@ impl Permission {
         if matches!(answer.await, Ok(0)) {
             cx.update(|cx| cx.open_url(url));
         }
+    }
+}
+
+async fn receive_permission_result(rx: async_channel::Receiver<bool>) -> bool {
+    rx.recv().await.unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::receive_permission_result;
+    use std::future::Future;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn callback_result_before_first_poll_preserves_grant_and_denial() {
+        for granted in [false, true] {
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::spawn(move || tx.try_send(granted).unwrap())
+                .join()
+                .unwrap();
+            let mut result = std::pin::pin!(receive_permission_result(rx));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert_eq!(result.as_mut().poll(&mut cx), Poll::Ready(granted));
+        }
+    }
+
+    #[test]
+    fn callback_from_worker_wakes_pending_ui_future() {
+        let (tx, rx) = async_channel::bounded(1);
+        let count = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut result = std::pin::pin!(receive_permission_result(rx));
+        assert_eq!(result.as_mut().poll(&mut cx), Poll::Pending);
+        std::thread::spawn(move || tx.try_send(true).unwrap())
+            .join()
+            .unwrap();
+        assert!(count.0.load(Ordering::SeqCst) > 0);
+        assert_eq!(result.as_mut().poll(&mut cx), Poll::Ready(true));
+    }
+
+    #[test]
+    fn missing_callback_sender_is_treated_as_denial() {
+        let (tx, rx) = async_channel::bounded(1);
+        drop(tx);
+        let mut result = std::pin::pin!(receive_permission_result(rx));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(result.as_mut().poll(&mut cx), Poll::Ready(false));
     }
 }

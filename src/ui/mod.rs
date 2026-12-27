@@ -35,6 +35,10 @@ pub struct AppCoordinator {
 
 impl AppCoordinator {
     pub fn open_launcher(&self, cx: &mut App) {
+        self.open_launcher_task(cx).detach_and_log_err(cx);
+    }
+
+    fn open_launcher_task(&self, cx: &mut App) -> gpui::Task<anyhow::Result<gpui::AnyWindowHandle>> {
         let existing = self.state.read(cx).launcher_window;
         if let Some(handle) = existing.filter(|h| cx.windows().contains(h)) {
             cx.defer(move |cx| {
@@ -46,7 +50,7 @@ impl AppCoordinator {
                     log::warn!("Failed to restore launcher: {err:#}");
                 }
             });
-            return;
+            return gpui::Task::ready(Ok(handle));
         }
 
         // 初始高度仅用于打开窗口时居中，布局后由 LauncherView 按内容调整。
@@ -61,8 +65,10 @@ impl AppCoordinator {
         let bounds = Bounds::centered(None, size(px(LAUNCHER_WIDTH), px(h)), cx);
         let coord = self.clone();
         let state_for_win = self.state.clone();
+        let handle_slot = Rc::new(std::cell::Cell::new(None));
+        let created_handle = handle_slot.clone();
 
-        cx.open_window(
+        let open_task = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -77,9 +83,24 @@ impl AppCoordinator {
                 #[cfg(target_os = "macos")]
                 platform::macos::configure_launcher_titlebar(window, launcher::BACKGROUND);
                 let handle = window.window_handle();
+                created_handle.set(Some(handle));
                 state_for_win.update(cx, |st, _| {
                     st.launcher_window = Some(handle);
                 });
+                #[cfg(target_os = "macos")]
+                {
+                    let state = state_for_win.clone();
+                    window.on_window_should_close(cx, move |_, cx| {
+                        state.update(cx, |st, cx| {
+                            st.authorization.close_launcher(handle);
+                            if st.launcher_window == Some(handle) {
+                                st.launcher_window = None;
+                            }
+                            cx.notify();
+                        });
+                        true
+                    });
+                }
                 #[cfg(not(target_os = "macos"))]
                 {
                     let on_close = coord.clone();
@@ -90,8 +111,13 @@ impl AppCoordinator {
                 }
                 cx.new(|_| launcher::LauncherView::new(coord))
             },
-        )
-        .detach_and_log_err(cx);
+        );
+        cx.spawn(async move |_| {
+            open_task.await?;
+            handle_slot
+                .get()
+                .ok_or_else(|| anyhow::anyhow!("主面板未返回窗口句柄"))
+        })
     }
 
     fn hide_launcher(&self, cx: &mut App) {
@@ -177,30 +203,71 @@ impl AppCoordinator {
 
     #[cfg(target_os = "macos")]
     fn request_permission(&self, permission: Permission, cx: &mut App) {
-        self.state.update(cx, |st, cx| {
-            st.phase = RecorderPhase::Authorizing;
+        let Some(request) = self.state.update(cx, |st, cx| {
+            let request = st.authorization.begin(&mut st.phase, permission);
             cx.notify();
-        });
+            request
+        }) else {
+            return;
+        };
         // 从托盘发起时，用户可能已关闭主面板。
-        self.open_launcher(cx);
+        // 等待创建完成，绑定这一次窗口；不能在授权返回时读取替代窗口。
+        let open_task = self.open_launcher_task(cx);
         let coord = self.clone();
         cx.spawn(async move |cx| {
-            let granted = permission.request(cx).await;
-            let launcher = cx.update(|cx| coord.state.read(cx).launcher_window);
+            let launcher = match open_task.await {
+                Ok(handle) => handle,
+                Err(err) => {
+                    cx.update(|cx| {
+                        coord.state.update(cx, |st, cx| {
+                            st.authorization.finish(
+                                request, &mut st.phase, false, None, false,
+                            );
+                            st.error_message = Some(format!("无法打开授权面板: {err:#}"));
+                            cx.notify();
+                        });
+                    });
+                    return;
+                }
+            };
+            let bound = cx.update(|cx| {
+                let live = cx.windows().contains(&launcher);
+                coord.state.update(cx, |st, _| {
+                    live
+                        && st.launcher_window == Some(launcher)
+                        && st.authorization.bind_launcher(request, launcher)
+                })
+            });
+            let granted = if bound {
+                permission.request(cx).await && permission.is_granted()
+            } else {
+                false
+            };
+            let launcher = cx.update(|cx| {
+                let st = coord.state.read(cx);
+                st.authorization.launcher(
+                    request,
+                    st.phase,
+                    st.launcher_window,
+                    cx.windows().contains(&launcher),
+                )
+            });
             if !granted && let Some(handle) = launcher {
                 permission.show_settings_prompt(handle, cx).await;
             }
             cx.update(|cx| {
-                coord.state.update(cx, |st, cx| {
-                    st.phase = RecorderPhase::Idle;
+                let live = launcher.is_some_and(|h| cx.windows().contains(&h));
+                let action = coord.state.update(cx, |st, cx| {
+                    let action = st.authorization.finish(
+                        request, &mut st.phase, granted, st.launcher_window, live,
+                    );
                     cx.notify();
+                    action
                 });
-                if !granted || !launcher.is_some_and(|h| cx.windows().contains(&h)) {
-                    return;
-                }
-                match permission {
-                    Permission::Screen => coord.start_record_flow(cx),
-                    Permission::Microphone => coord.set_microphone(true, cx),
+                match action {
+                    Some(Permission::Screen) => coord.start_record_flow(cx),
+                    Some(Permission::Microphone) => coord.set_microphone(true, cx),
+                    None => {}
                 }
             });
         })
@@ -369,8 +436,17 @@ impl AppCoordinator {
 
     /// 正式启动底层采集 + 硬件编码会话：先等待右上角防录屏悬浮胶囊创建完毕拿到原生窗口 ID，再启动采集流彻底剔除它
     pub fn begin_recording(&self, target: CaptureTarget, cx: &mut App) {
-        self.state
-            .update(cx, |st, _| st.phase = RecorderPhase::Starting);
+        if !self.state.read(cx).phase.can_begin_recording() {
+            return;
+        }
+        let generation = self.state.update(cx, |st, _| {
+            st.phase = RecorderPhase::Starting;
+            st.recording_start_generation = st
+                .recording_start_generation
+                .checked_add(1)
+                .expect("recording start generation exhausted");
+            st.recording_start_generation
+        });
         self.close_picker(cx);
 
         let screen_opt = self.selected_screen(cx);
@@ -403,6 +479,8 @@ impl AppCoordinator {
         let border_id = 0;
         let coord_hud = self.clone();
         let state_for_hud = self.state.clone();
+        let hud_handle = Rc::new(std::cell::Cell::new(None));
+        let created_hud = hud_handle.clone();
 
         let hud_task = cx.open_window(
             WindowOptions {
@@ -418,15 +496,27 @@ impl AppCoordinator {
                 ..Default::default()
             },
             move |window, cx| {
+                let st = state_for_hud.read(cx);
+                if !crate::state::is_current_start(
+                    st.phase, generation, st.recording_start_generation,
+                ) {
+                    Self::remove_window(Some(window.window_handle()), cx);
+                    return cx.new(|cx| hud::HudView::new(coord_hud, border, cx));
+                }
                 if let Some(native_id) = platform::configure_hud_window(window) {
                     id_slot_cb.set(native_id);
                 }
                 let handle = window.window_handle();
+                created_hud.set(Some(handle));
                 state_for_hud.update(cx, |st, _| {
                     st.hud_window = Some(handle);
                 });
                 let stop = coord_hud.clone();
                 window.on_window_should_close(cx, move |_, cx| {
+                    let st = stop.state.read(cx);
+                    if st.recording_start_generation != generation || st.hud_window != Some(handle) {
+                        return true;
+                    }
                     stop.stop_recording(None, cx);
                     false
                 });
@@ -438,6 +528,12 @@ impl AppCoordinator {
         cx.spawn(async move |cx| {
             if let Err(err) = hud_task.await {
                 cx.update(|cx| {
+                    let st = coord.state.read(cx);
+                    if !crate::state::is_current_start(
+                        st.phase, generation, st.recording_start_generation,
+                    ) {
+                        return;
+                    }
                     coord.state.update(cx, |st, cx| {
                         st.phase = RecorderPhase::Idle;
                         st.error_message = Some(format!("无法打开录制控制条: {err:#}"));
@@ -448,7 +544,9 @@ impl AppCoordinator {
                 return;
             }
             cx.update(|cx| {
-                coord.start_session_after_hud_ready(target, [id_slot.get(), border_id], cx);
+                coord.start_session_after_hud_ready(
+                    target, [id_slot.get(), border_id], generation, hud_handle.get(), cx,
+                );
             });
         })
         .detach();
@@ -458,8 +556,22 @@ impl AppCoordinator {
         &self,
         target: CaptureTarget,
         excluded_window_ids: [u64; 2],
+        generation: u64,
+        expected_hud: Option<gpui::AnyWindowHandle>,
         cx: &mut App,
     ) {
+        let st = self.state.read(cx);
+        if !crate::state::is_current_start(st.phase, generation, st.recording_start_generation) {
+            return;
+        }
+        let live = expected_hud.is_some_and(|h| cx.windows().contains(&h));
+        if !crate::state::can_start_session(st.phase, expected_hud, st.hud_window, live) {
+            // Do not disturb a successor that owns another HUD.
+            if st.phase == RecorderPhase::Starting && st.hud_window == expected_hud {
+                self.stop_recording(None, cx);
+            }
+            return;
+        }
         let session_cfg_res: anyhow::Result<RecordSessionConfig> = {
             let st = self.state.read(cx);
             st.prefs.ensure_output_dir().map(|dir| {
@@ -546,6 +658,18 @@ impl AppCoordinator {
     }
 
     pub fn stop_recording(&self, reason: Option<CaptureEnd>, cx: &mut App) {
+        let cancelled_start = self.state.update(cx, |st, cx| {
+            let cancelled = st.phase.cancel_start();
+            if cancelled {
+                cx.notify();
+            }
+            cancelled
+        });
+        if cancelled_start {
+            self.close_hud(cx);
+            self.open_launcher(cx);
+            return;
+        }
         let controller_opt = self.state.update(cx, |st, cx| {
             if !matches!(st.phase, RecorderPhase::Recording | RecorderPhase::Paused) {
                 return None;
@@ -663,7 +787,10 @@ impl AppCoordinator {
             }
             ExternalCommand::QuitApp => {
                 let phase = self.state.read(cx).phase;
-                if matches!(phase, RecorderPhase::Recording | RecorderPhase::Paused) {
+                if matches!(
+                    phase,
+                    RecorderPhase::Starting | RecorderPhase::Recording | RecorderPhase::Paused
+                ) {
                     self.stop_recording(None, cx);
                 }
                 cx.quit();

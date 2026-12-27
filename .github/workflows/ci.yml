@@ -9,6 +9,18 @@ permissions:
   contents: read
 
 jobs:
+  authorization-policy:
+    name: Authorization policy (no GUI dependencies)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run authorization and startup policy regressions
+        run: |
+          mkdir -p target
+          rustc --edition=2024 --test tests/authorization_regression.rs -o target/authorization-regression
+          ./target/authorization-regression
+
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

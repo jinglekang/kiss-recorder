@@ -6,25 +6,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-/// 应用生命周期状态机
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RecorderPhase {
-    /// 空闲态：主控小面板可见，托盘为常规图标
-    Idle,
-    /// 等待系统授权期间，禁止重入录制和麦克风开关。
-    Authorizing,
-    /// 窗口点选遮罩激活中
-    PickingWindow,
-    /// 矩形拖拽遮罩激活中
-    PickingRegion,
-    Starting,
-    /// 正在录制中：主面板隐藏，右上角防录屏悬浮胶囊 + 托盘红点 + 任务栏录制徽标
-    Recording,
-    /// 录制已暂停
-    Paused,
-    /// 正在刷入硬件编码尾帧并封包 MP4
-    Finalizing,
-}
+mod phase;
+pub use phase::RecorderPhase;
+pub(crate) use phase::{can_start_session, is_current_start};
+#[cfg(target_os = "macos")]
+pub(crate) mod authorization;
 
 /// 音频输入/输出设备条目
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,6 +142,9 @@ pub enum ExternalCommand {
 /// 全局共享状态（由 GPUI `Entity<AppState>` 持有）
 pub struct AppState {
     pub phase: RecorderPhase,
+    pub(crate) recording_start_generation: u64,
+    #[cfg(target_os = "macos")]
+    pub(crate) authorization: authorization::Authorization<AnyWindowHandle>,
     pub prefs: UserPreferences,
     pub advanced_open: bool,
     pub displays: Vec<DisplayInfo>,
@@ -184,8 +173,11 @@ impl AppState {
         let mut prefs = prefs;
         // 恢复已开启的开关时只检查现有权限，首次申请留给用户点击。
         #[cfg(target_os = "macos")]
-        if prefs.record_mic && !crate::platform::macos::Permission::Microphone.is_granted() {
-            prefs.record_mic = false;
+        {
+            prefs.record_mic = authorization::restore_microphone(
+                prefs.record_mic,
+                !prefs.record_mic || crate::platform::macos::Permission::Microphone.is_granted(),
+            );
         }
         // KISS 容错：若上次选中的外接音频/麦克风设备已拔出，自动静默回退至系统默认（None）
         if let Some(ref id) = prefs.system_audio_device_id
@@ -204,6 +196,9 @@ impl AppState {
 
         Self {
             phase: RecorderPhase::Idle,
+            recording_start_generation: 0,
+            #[cfg(target_os = "macos")]
+            authorization: Default::default(),
             prefs,
             advanced_open: false,
             displays,
